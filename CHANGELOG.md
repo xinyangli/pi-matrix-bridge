@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Thread-scoped, default-deny routing.** Messages are forwarded only when they
+  arrive inside a Matrix thread bound to this bridge instance; main-timeline and
+  unbound-thread messages are dropped without consuming the session (one quiet
+  hint per room per process). `/bind`, `/unbind`, `/list`, `/help` and `/stop`
+  are bridge commands and are never forwarded. Host `!compact`/`!model`/
+  `!thinking` commands also require a bound thread and reply there. Replies,
+  streamed thinking, streamed response edits and tool blocks are sent into the
+  bound thread via `m.relates_to` (`m.thread`). The mapping is one-to-one: a pi
+  session id owns at most one thread, and `/bind` in a new thread moves that
+  binding so later traffic follows the new thread. Bindings persist atomically in
+  `~/.pi/matrix-bridge-bindings.json` as one row per session id, so a resumed
+  session (same id) reloads its thread; a new session id never inherits an old
+  binding, and can take an inactive thread over with `/bind`. Multiple bridge
+  instances can share one Matrix account; each serves only threads owned by its
+  own session id.
+
 ## [0.5.0] - 2026-06-07
 
 ### Added

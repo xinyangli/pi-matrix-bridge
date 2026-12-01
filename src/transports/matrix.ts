@@ -10,6 +10,7 @@ import {
 import * as os from "os";
 import * as path from "path";
 import type { ChallengeAuth } from "../auth/challenge-auth.js";
+import { threadRelation, threadRootOf } from "../routing.js";
 import type { ExternalMessage } from "../types.js";
 import type { ITransportProvider } from "./interface.js";
 import {
@@ -29,6 +30,8 @@ interface OutboundJob {
   text: string;
   /** Target event id — required for edits. */
   messageId?: string;
+  /** Thread root for a new message; inherited by the edited target otherwise. */
+  threadRootId?: string;
   resolve: (eventId: string) => void;
   reject: (err: Error) => void;
   /** How many times dispatch has been attempted (for the rate-limit retry cap). */
@@ -64,6 +67,7 @@ export class MatrixProvider implements ITransportProvider {
   private _isConnected = false;
   private messageHandler?: (message: ExternalMessage) => void;
   private errorHandler?: (error: Error) => void;
+  private redactionHandler?: (roomId: string, eventId: string) => void;
   private botUserId?: string;
   private joinedRooms = new Set<string>();
   private roomMemberCount = new Map<string, number>();
@@ -163,6 +167,17 @@ export class MatrixProvider implements ITransportProvider {
       }
     });
 
+    // A redacted thread root keeps its event id, so the binding survives; the
+    // index only marks it so /list can say the root is gone.
+    this.client.on("room.event", (roomId: string, event: unknown) => {
+      if (!event || typeof event !== "object") return;
+      if (!("type" in event) || event.type !== "m.room.redaction") return;
+      const redacted = "redacts" in event ? event.redacts : undefined;
+      if (typeof redacted === "string") {
+        this.redactionHandler?.(roomId, redacted);
+      }
+    });
+
     try {
       await this.client.start();
     } catch (error) {
@@ -210,19 +225,28 @@ export class MatrixProvider implements ITransportProvider {
     this.connectedAt = 0;
   }
 
-  async sendMessage(chatId: string, text: string): Promise<string> {
+  async sendMessage(
+    chatId: string,
+    text: string,
+    threadRootId?: string
+  ): Promise<string> {
     if (!this.client) {
       throw new Error("Matrix client not connected");
     }
     if (!text?.trim()) return "";
 
-    return this.enqueue({ kind: "send", chatId, text });
+    return this.enqueue({ kind: "send", chatId, text, threadRootId });
   }
 
-  async editMessage(chatId: string, messageId: string, text: string): Promise<void> {
+  async editMessage(
+    chatId: string,
+    messageId: string,
+    text: string,
+    threadRootId?: string
+  ): Promise<void> {
     if (!this.client || !messageId || !text?.trim()) return;
 
-    await this.enqueue({ kind: "edit", chatId, messageId, text });
+    await this.enqueue({ kind: "edit", chatId, messageId, text, threadRootId });
   }
 
   /**
@@ -230,7 +254,9 @@ export class MatrixProvider implements ITransportProvider {
    * pending edits to the same message are coalesced (the queued text is replaced)
    * so a backoff doesn't flush a run of stale intermediate edits.
    */
-  private enqueue(spec: Pick<OutboundJob, "kind" | "chatId" | "text" | "messageId">): Promise<string> {
+  private enqueue(
+    spec: Pick<OutboundJob, "kind" | "chatId" | "text" | "messageId" | "threadRootId">
+  ): Promise<string> {
     if (spec.kind === "edit") {
       const pending = this.findCoalescableEdit(spec.chatId, spec.messageId);
       if (pending) {
@@ -319,6 +345,9 @@ export class MatrixProvider implements ITransportProvider {
           format: "org.matrix.custom.html",
           formatted_body: formattedBody,
         }),
+        ...(job.threadRootId && {
+          "m.relates_to": threadRelation(job.threadRootId),
+        }),
       });
     }
 
@@ -371,6 +400,10 @@ export class MatrixProvider implements ITransportProvider {
     this.errorHandler = handler;
   }
 
+  onRedaction(handler: (roomId: string, eventId: string) => void): void {
+    this.redactionHandler = handler;
+  }
+
   private async handleMessage(roomId: string, event: any): Promise<void> {
     if (!this.client || !this.botUserId) return;
 
@@ -383,6 +416,7 @@ export class MatrixProvider implements ITransportProvider {
     const username = extractUsername(userId);
     const messageText = event.content.body;
     const messageId = event.event_id;
+    const threadRootId = threadRootOf(event.content);
 
     // Determine if group chat from cached member count (no API call per message)
     let memberCount = this.roomMemberCount.get(roomId);
@@ -450,6 +484,7 @@ export class MatrixProvider implements ITransportProvider {
         messageId,
         isGroupChat,
         wasMentioned,
+        threadRootId,
       };
 
       this.messageHandler(externalMessage);

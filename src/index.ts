@@ -1,13 +1,23 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import * as fs from "fs";
+import * as path from "path";
 import { ChallengeAuth } from "./auth/challenge-auth.js";
 import { loadConfig, saveConfig, shouldAutoConnect } from "./config.js";
 import { extractTextFromMessage, extractThinkingFromMessage, formatToolCall, formatToolResult, hasToolCalls, splitMessage } from "./formatting.js";
 import { handleHostCommand, isHostCommand } from "./host-commands.js";
-import { acquireLock, releaseLock } from "./lock.js";
+import { acquireLock, isSessionLocked, releaseLock } from "./lock.js";
+import {
+  BindingRegistry,
+  ThreadRouter,
+  readBindingsFile,
+  resolveBindingsPath,
+  writeSessionBindings,
+} from "./routing.js";
+import type { RoutedRemoteChat } from "./routing.js";
 import { TransportManager } from "./transports/manager.js";
 import { MatrixProvider } from "./transports/matrix.js";
-import type { PendingRemoteChat, TransportStatus } from "./types.js";
+import type { TransportStatus } from "./types.js";
 import { openMainMenu } from "./ui/main-menu.js";
 import { createStatusWidget } from "./ui/status-widget.js";
 
@@ -45,9 +55,29 @@ interface HostCommandSession {
  */
 export default function (pi: ExtensionAPI): void {
   const transportManager = new TransportManager();
-  let pendingRemoteChat: PendingRemoteChat | null = null;
+  let pendingRemoteChat: RoutedRemoteChat | null = null;
   let auth: ChallengeAuth;
   let ctx: ExtensionContext;
+  let router: ThreadRouter | null = null;
+  let bindings: BindingRegistry = new BindingRegistry();
+  let bindingsPath = resolveBindingsPath();
+  let sessionId = "unknown";
+
+  /**
+   * First instance to create the claim file answers a global command (e.g.
+   * /list in the main timeline), so multiple bridge instances do not all reply.
+   */
+  function claimCommandOnce(eventId: string): boolean {
+    try {
+      const dir = path.join(path.dirname(bindingsPath), "matrix-bridge-command-claims");
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const safe = eventId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "event";
+      fs.writeFileSync(path.join(dir, safe), "", { flag: "wx", mode: 0o600 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   // Live streaming state — thinking and the response each get one message that's
   // edited in place as tokens arrive, so the user can read along and steer/stop.
@@ -141,7 +171,7 @@ export default function (pi: ExtensionAPI): void {
    * sends immediately; later pushes for the same stream edit the same message.
    */
   async function pushStream(
-    chat: PendingRemoteChat,
+    chat: RoutedRemoteChat,
     state: StreamState,
     text: string,
     force = false
@@ -151,9 +181,20 @@ export default function (pi: ExtensionAPI): void {
     if (!force && state.msgId && now - state.lastEditAt < STREAM_EDIT_THROTTLE_MS) return;
 
     if (!state.msgId) {
-      state.msgId = await transportManager.sendMessage(chat.chatId, chat.transport, text);
+      state.msgId = await transportManager.sendMessage(
+        chat.chatId,
+        chat.transport,
+        text,
+        chat.threadRootId
+      );
     } else {
-      await transportManager.editMessage(chat.chatId, chat.transport, state.msgId, text);
+      await transportManager.editMessage(
+        chat.chatId,
+        chat.transport,
+        state.msgId,
+        text,
+        chat.threadRootId
+      );
     }
     state.lastText = text;
     state.lastEditAt = now;
@@ -174,7 +215,7 @@ export default function (pi: ExtensionAPI): void {
    * Push the current response render to its message. `force` bypasses the edit
    * throttle (used when a tool starts/finishes, so it appears immediately).
    */
-  async function pushResponse(chat: PendingRemoteChat, force = false): Promise<void> {
+  async function pushResponse(chat: RoutedRemoteChat, force = false): Promise<void> {
     await pushStream(chat, responseStream, renderResponse(), force);
   }
 
@@ -228,6 +269,78 @@ export default function (pi: ExtensionAPI): void {
       auth.loadFromConfig(config.auth);
     }
 
+    // Thread routing state. pi's session id is the only session identity: a
+    // binding is served by the process whose id matches, and a new session id
+    // never resurrects an old session's bindings.
+    sessionId = ctx.sessionManager.getSessionId();
+    bindingsPath = resolveBindingsPath(config.bindingsPath);
+    bindings = new BindingRegistry(readBindingsFile(bindingsPath));
+
+    router = new ThreadRouter({
+      ownSessionId: sessionId,
+      registry: bindings,
+      persist: () => writeSessionBindings(bindings.all(), sessionId, bindingsPath),
+      refreshBindings: () => {
+        bindings.mergeForeign(readBindingsFile(bindingsPath), sessionId);
+      },
+      isSessionLive: isSessionLocked,
+      claimCommand: claimCommandOnce,
+      send: async (transport, roomId, text, threadRootId) => {
+        await transportManager.sendMessage(roomId, transport, text, threadRootId);
+      },
+      stopTyping: (transport, roomId) => {
+        transportManager.stopTyping(roomId, transport).catch(() => {});
+      },
+      notify: (level, message) => ctx.ui.notify(message, level),
+      isIdle: () => ctx.isIdle(),
+      abort: () => ctx.abort(),
+      getPendingChat: () => pendingRemoteChat,
+      setPendingChat: (chat) => {
+        pendingRemoteChat = chat;
+      },
+      forward: async (msg) => {
+        // Known "!commands" run a host session action and reply in the same
+        // thread. Everything else, including unknown "!text", is chat.
+        if (isHostCommand(msg.content)) {
+          const hostCtx = ctx as unknown as HostCommandContext;
+          const hostSession = pi as unknown as HostCommandSession;
+          transportManager.stopTyping(msg.chatId, msg.transport).catch(() => {});
+          await handleHostCommand(
+            msg.content,
+            {
+              compact: (instructions) => hostCtx.compact(instructions),
+              resolveModel: (spec) => hostCtx.models.resolve(spec),
+              getModel: () => hostCtx.model,
+              setModel: (model) => hostSession.setModel(model),
+              getThinkingLevel: () => hostSession.getThinkingLevel(),
+              setThinkingLevel: (level) => hostSession.setThinkingLevel(level),
+            },
+            (text) =>
+              transportManager.sendMessage(
+                msg.chatId,
+                msg.transport,
+                text,
+                pendingRemoteChat?.threadRootId
+              )
+          );
+          if (ctx.isIdle()) pendingRemoteChat = null;
+          return;
+        }
+
+        const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${msg.content}`;
+        // Only queue as a follow-up when the agent is mid-turn — that's the case
+        // `followUp` was added for (avoiding a crash on a message arriving during
+        // a turn, fixes #10). When idle, send normally so the message triggers a
+        // turn and renders immediately; otherwise the very first message can sit
+        // in the queue without ever showing.
+        pi.sendUserMessage(
+          taggedMessage,
+          ctx.isIdle() ? undefined : { deliverAs: "followUp" }
+        );
+      },
+      now: () => new Date(),
+    });
+
     // Initialize the Matrix transport in the background (non-blocking)
     (async () => {
       if (config.matrix?.homeserverUrl && config.matrix?.accessToken) {
@@ -238,14 +351,14 @@ export default function (pi: ExtensionAPI): void {
       // Auto-connect if configured
       const transports = transportManager.getAllTransports();
       if (transports.length > 0 && shouldAutoConnect()) {
-        if (!acquireLock()) {
+        if (!acquireLock(sessionId)) {
           ctx.ui.notify("ℹ️ matrix-bridge: another instance is already connected — skipping auto-connect", "info");
         } else {
           try {
             await transportManager.connectAll();
             updateWidget();
           } catch (err) {
-            releaseLock();
+            releaseLock(sessionId);
             ctx.ui.notify(`⚠️ Some transports failed to connect: ${(err as Error).message}`, "warning");
           }
         }
@@ -255,66 +368,17 @@ export default function (pi: ExtensionAPI): void {
     });
 
     transportManager.onMessage((msg) => {
-      // "stop" interrupts the current turn. Accept a bare word or a / or !
-      // prefix ("stop", "/stop", "!stop"). It's a reserved word for any
-      // authorized user (onMessage only fires post-auth) and is not forwarded
-      // to the agent.
-      const stripped = msg.content.trim().replace(/^[/!]/, "").toLowerCase();
-      if (stripped === "stop") {
-        if (!ctx.isIdle()) ctx.abort();
-        // Clear the typing indicator left over from the interrupted turn so the
-        // client stops showing the "thinking" animation immediately.
-        transportManager.stopTyping(msg.chatId, msg.transport).catch(() => {});
-        transportManager
-          .sendMessage(msg.chatId, msg.transport, "⏹️ Stopped the current turn.")
-          .catch((err) =>
-            ctx.ui.notify(`Failed to send stop ack: ${(err as Error).message}`, "error")
-          );
-        return;
+      void router?.handle(msg).catch((err) => {
+        ctx.ui.notify(`❌ matrix-bridge routing error: ${(err as Error).message}`, "error");
+      });
+    });
+
+    // Redacting a thread root does not delete the thread: keep the binding and
+    // let /list report that the root is gone.
+    transportManager.onRedaction((roomId, eventId) => {
+      if (bindings.markRootRedacted(roomId, eventId)) {
+        writeSessionBindings(bindings.all(), sessionId, bindingsPath);
       }
-
-      pendingRemoteChat = {
-        chatId: msg.chatId,
-        transport: msg.transport,
-        username: msg.username,
-        messageId: msg.messageId,
-      };
-
-      // Known "!commands" run a host session action; everything else (unknown
-      // "!text", all "/text") keeps flowing through sendUserMessage. Bridge
-      // admin commands ("!help", ...) never reach this point: the auth layer
-      // consumes them first.
-      if (isHostCommand(msg.content)) {
-        const hostCtx = ctx as unknown as HostCommandContext;
-        const hostSession = pi as unknown as HostCommandSession;
-        transportManager.stopTyping(msg.chatId, msg.transport).catch(() => {});
-        void handleHostCommand(
-          msg.content,
-          {
-            compact: (instructions) => hostCtx.compact(instructions),
-            resolveModel: (spec) => hostCtx.models.resolve(spec),
-            getModel: () => hostCtx.model,
-            setModel: (model) => hostSession.setModel(model),
-            getThinkingLevel: () => hostSession.getThinkingLevel(),
-            setThinkingLevel: (level) => hostSession.setThinkingLevel(level),
-          },
-          (text) => transportManager.sendMessage(msg.chatId, msg.transport, text)
-        ).catch((err) =>
-          ctx.ui.notify(
-            `❌ Host command failed: ${err instanceof Error ? err.message : String(err)}`,
-            "error"
-          )
-        );
-        return;
-      }
-
-      const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${msg.content}`;
-      // Only queue as a follow-up when the agent is mid-turn — that's the case
-      // `followUp` was added for (avoiding a crash on a message arriving during
-      // a turn, fixes #10). When idle, send normally so the message triggers a
-      // turn and renders immediately; otherwise the very first message can sit
-      // in the queue without ever showing.
-      pi.sendUserMessage(taggedMessage, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
     });
 
     transportManager.onError((err, transport) => {
@@ -421,6 +485,13 @@ export default function (pi: ExtensionAPI): void {
     if (!pendingRemoteChat) return;
     const chat = pendingRemoteChat;
 
+    // An unbind during an active turn detaches the conversation: drop the
+    // response instead of leaking it into a thread that is no longer bound.
+    if (!chat.threadRootId || !bindings.get(chat.chatId, chat.threadRootId)) {
+      pendingRemoteChat = null;
+      return;
+    }
+
     try {
       const message = event.message as AssistantMessage;
       const hasPendingTools = hasToolCalls(message);
@@ -432,7 +503,13 @@ export default function (pi: ExtensionAPI): void {
         const finalThinking = `💭 ${extractThinkingFromMessage(message)}`;
         if (finalThinking !== thinkingStream.lastText) {
           await transportManager
-            .editMessage(chat.chatId, chat.transport, thinkingStream.msgId, finalThinking)
+            .editMessage(
+              chat.chatId,
+              chat.transport,
+              thinkingStream.msgId,
+              finalThinking,
+              chat.threadRootId
+            )
             .catch(() => {});
         }
       }
@@ -455,13 +532,19 @@ export default function (pi: ExtensionAPI): void {
             chat.chatId,
             chat.transport,
             responseStream.msgId,
-            fullText
+            fullText,
+            chat.threadRootId
           );
         }
       } else {
         // Nothing was streamed (e.g. a tool-only turn) — send it now, chunked.
         for (const chunk of splitMessage(fullText, 4000)) {
-          await transportManager.sendMessage(chat.chatId, chat.transport, chunk);
+          await transportManager.sendMessage(
+            chat.chatId,
+            chat.transport,
+            chunk,
+            chat.threadRootId
+          );
         }
       }
 
@@ -483,7 +566,7 @@ export default function (pi: ExtensionAPI): void {
    */
   pi.on("session_shutdown", async (_event, _context) => {
     await transportManager.disconnectAll();
-    releaseLock();
+    releaseLock(sessionId);
   });
 
   /**
@@ -522,13 +605,19 @@ export default function (pi: ExtensionAPI): void {
           "/matrix-bridge toggletools       Toggle tool call visibility",
           "/matrix-bridge togglethinking    Toggle live thinking (💭) visibility",
           "",
+          "Threads (send in Matrix):",
+          "  /bind            Bind this session to the current thread (moves an existing binding)",
+          "  /unbind          Detach the current thread",
+          "  /list            List bindings, owners and last activity",
+          "  /stop            Interrupt this thread's turn",
+          "",
           "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
         ];
         context.ui.notify(helpText.join("\n"), "info");
         break;
       }
       case "connect":
-        if (!acquireLock()) {
+        if (!acquireLock(sessionId)) {
           context.ui.notify("⚠️ Another matrix-bridge instance is already connected. Run /matrix-bridge disconnect there first.", "warning");
           break;
         }
@@ -537,7 +626,7 @@ export default function (pi: ExtensionAPI): void {
           context.ui.notify("✅ Connected to all configured transports", "info");
           updateWidget();
         } catch (err) {
-          releaseLock();
+          releaseLock(sessionId);
           context.ui.notify(
             `❌ Connection failed: ${(err as Error).message}`,
             "error"
@@ -547,7 +636,7 @@ export default function (pi: ExtensionAPI): void {
 
       case "disconnect": {
         await transportManager.disconnectAll();
-        releaseLock();
+        releaseLock(sessionId);
         context.ui.notify("🔌 Disconnected from all transports", "info");
         updateWidget();
         break;
@@ -578,12 +667,12 @@ export default function (pi: ExtensionAPI): void {
             saveConfig(config);
             const matrixProvider = new MatrixProvider(config.matrix, auth);
             transportManager.addTransport(matrixProvider);
-            if (acquireLock()) {
+            if (acquireLock(sessionId)) {
               try {
                 await matrixProvider.connect();
                 context.ui.notify("✅ Matrix configured and connected", "info");
               } catch (err) {
-                releaseLock();
+                releaseLock(sessionId);
                 context.ui.notify(`⚠️ Matrix setup error: ${(err as Error).message}`, "error");
               }
             } else {
@@ -614,6 +703,9 @@ export default function (pi: ExtensionAPI): void {
         const status = transportManager.getStatus();
         const lines = [
           "━━━ Matrix Bridge Status ━━━",
+          "",
+          `Session: ${sessionId}`,
+          `Bindings: ${bindings.all().length} (this session: ${bindings.forSession(sessionId).length})`,
           "",
           "Transports:",
           ...status.map(

@@ -20,6 +20,8 @@ export interface ExternalMessage {
   isGroupChat: boolean;
   /** Was the bot mentioned? (for group chats) */
   wasMentioned?: boolean;
+  /** Matrix thread root event id when this message is a thread reply. */
+  threadRootId?: string;
 }
 
 /**
@@ -39,6 +41,8 @@ export interface MatrixBridgeConfig {
   /** Hide the model's reasoning (💭) from remote messages. Shown by default. */
   hideThinking?: boolean;
   showWidget?: boolean;
+  /** Override the thread-binding store path (default ~/.pi/matrix-bridge-bindings.json). */
+  bindingsPath?: string;
 }
 
 /**
@@ -49,6 +53,8 @@ export interface PendingRemoteChat {
   transport: string;
   username: string;
   messageId: string;
+  /** Thread root for the turn; replies and streamed edits land inside it. */
+  threadRootId?: string;
 }
 
 /**

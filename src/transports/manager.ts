@@ -8,6 +8,7 @@ export class TransportManager {
   private transports = new Map<string, ITransportProvider>();
   private messageHandler?: (message: ExternalMessage) => void;
   private errorHandler?: (error: Error, transport: string) => void;
+  private redactionHandler?: (roomId: string, eventId: string) => void;
 
   /**
    * Register a transport provider
@@ -26,6 +27,13 @@ export class TransportManager {
     transport.onError((err) => {
       if (this.errorHandler) {
         this.errorHandler(err, transport.type);
+      }
+    });
+
+    // Forward redactions when the transport supports them
+    transport.onRedaction?.((roomId, eventId) => {
+      if (this.redactionHandler) {
+        this.redactionHandler(roomId, eventId);
       }
     });
   }
@@ -72,7 +80,8 @@ export class TransportManager {
   async sendMessage(
     chatId: string,
     transportType: string,
-    text: string
+    text: string,
+    threadRootId?: string
   ): Promise<string> {
     const transport = this.transports.get(transportType);
     if (!transport) {
@@ -81,7 +90,7 @@ export class TransportManager {
     if (!transport.isConnected) {
       throw new Error(`Transport ${transportType} not connected`);
     }
-    return await transport.sendMessage(chatId, text);
+    return await transport.sendMessage(chatId, text, threadRootId);
   }
 
   /**
@@ -91,11 +100,12 @@ export class TransportManager {
     chatId: string,
     transportType: string,
     messageId: string,
-    text: string
+    text: string,
+    threadRootId?: string
   ): Promise<void> {
     const transport = this.transports.get(transportType);
     if (transport?.isConnected) {
-      await transport.editMessage(chatId, messageId, text);
+      await transport.editMessage(chatId, messageId, text, threadRootId);
     }
   }
 
@@ -131,6 +141,13 @@ export class TransportManager {
    */
   onError(handler: (error: Error, transport: string) => void): void {
     this.errorHandler = handler;
+  }
+
+  /**
+   * Register handler for redactions from all transports
+   */
+  onRedaction(handler: (roomId: string, eventId: string) => void): void {
+    this.redactionHandler = handler;
   }
 
   /**
