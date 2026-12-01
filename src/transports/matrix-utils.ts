@@ -2,6 +2,8 @@
  * Pure utility functions for Matrix transport.
  * Extracted for testability — no SDK or network dependencies.
  */
+import MarkdownIt, { type Token } from "markdown-it";
+
 
 /** Small note prepended to the first message delivered after a rate-limit backoff. */
 export const RATE_LIMIT_NOTE = "⏳ *(delayed — rate limited)*";
@@ -37,52 +39,124 @@ export function getRetryAfterMs(err: unknown): number | null {
   return typeof hint === "number" && hint > 0 ? hint : DEFAULT_RETRY_AFTER_MS;
 }
 
+/* @pi-matrix-bridge/matrix-markdown-v4
+ *
+ * Markdown -> Matrix `org.matrix.custom.html`, backed by markdown-it (CommonMark
+ * plus GFM tables/strikethrough). No hand-rolled parsing.
+ *
+ * Allowlist enforcement:
+ *   - `html: false` means raw HTML in the message is escaped, never emitted.
+ *   - The default preset only produces tags Matrix allows; the two exceptions
+ *     are handled by renderer overrides: GFM strikethrough emits <s> (Matrix
+ *     has none), so s_open/s_close render <del>; images would be external
+ *     loads, so the image rule emits the alt text (or URL) as text.
+ *   - Links keep only their href (markdown-it escapes attribute values);
+ *     javascript:, vbscript:, data: and file: destinations are rejected before
+ *     rendering, so no unsafe anchor is produced.
+ *
+ * `breaks: true` keeps single newlines meaningful (<br>), matching agent
+ * replies that Matrix clients would otherwise reflow. `typographer: false`
+ * keeps quotes and dashes verbatim.
+ */
+
 /** Escape HTML special characters */
 export function escapeHtml(text: string): string {
-  return text
+  return String(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 }
 
+const md = new MarkdownIt({
+  html: false,
+  linkify: true,
+  breaks: true,
+  typographer: false,
+});
+
+/* Matrix has no <s>; GFM strikethrough must render as <del>. */
+md.renderer.rules.s_open = () => "<del>";
+md.renderer.rules.s_close = () => "</del>";
+
+/* No external loads: an image becomes its alt text (or its URL as text). */
+md.renderer.rules.image = (tokens, idx) => {
+  const token = tokens[idx];
+  return escapeHtml(String(token.content || token.attrGet("src") || ""));
+};
+
+/* Keep <a> to the Matrix allowlist: href only, no title/target extras. */
+md.renderer.rules.link_open = (tokens, idx, options, _env, self) => {
+  const token = tokens[idx];
+  const href = token.attrGet("href");
+  token.attrs = href === null ? null : [["href", href]];
+  return self.renderToken(tokens, idx, options);
+};
+
+/* Schemes Matrix must never see. Control characters and surrounding
+ * whitespace are stripped first so `java\tscript:` cannot slip through. */
+const UNSAFE_SCHEME = /^(?:javascript|vbscript|data|file):/;
+
+function isSafeLink(url: string): boolean {
+  const normalized = String(url).replace(/[\u0000-\u0020\u007f]+/g, "").toLowerCase();
+  return !UNSAFE_SCHEME.test(normalized);
+}
+
+/* Parse links even when their scheme is unsafe, then drop the anchor and keep
+ * its label. markdown-it's stock validator leaves the whole `[label](url)`
+ * source as literal text instead. The token stream is the enforcement point:
+ * the renderer never sees an unsafe link_open afterwards. */
+md.validateLink = () => true;
+
+function stripUnsafeLinks(tokens: Token[]): void {
+  for (const token of tokens) {
+    if (token.type !== "inline" || !token.children) {
+      continue;
+    }
+    const children = token.children;
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      const child = children[i];
+      if (child.type !== "link_open" || isSafeLink(String(child.attrGet("href") || ""))) {
+        continue;
+      }
+      children.splice(i, 1);
+      for (let j = i; j < children.length; j += 1) {
+        if (children[j].type === "link_close") {
+          children.splice(j, 1);
+          break;
+        }
+      }
+    }
+  }
+}
+
+/* A message has markdown when the parsed token stream contains anything beyond
+ * plain paragraph text (headings, lists, fences, tables, emphasis, links,
+ * images, line breaks, ...). */
+function isPlain(tokens: Token[]): boolean {
+  for (const token of tokens) {
+    if (token.type === "inline") {
+      if (token.children?.some((child) => child.type !== "text")) {
+        return false;
+      }
+    } else if (token.type !== "paragraph_open" && token.type !== "paragraph_close") {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Convert markdown to Matrix HTML. Returns plain body + optional formatted HTML. */
 export function formatForMatrix(text: string): { body: string; formattedBody?: string } {
-  const hasMarkdown = /[*_`#[]/.test(text);
-  if (!hasMarkdown) {
-    return { body: text };
+  const source = String(text);
+  const env = {};
+  const tokens = md.parse(source, env);
+  const hasFormatting = !isPlain(tokens);
+  stripUnsafeLinks(tokens);
+  if (!hasFormatting) {
+    return { body: source };
   }
-
-  let html = text;
-
-  // Protect code blocks
-  const codeBlocks: string[] = [];
-  html = html.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-    codeBlocks.push(`<pre><code${lang ? ` class="language-${lang}"` : ""}>${escapeHtml(code.trimEnd())}</code></pre>`);
-    return `__CODEBLOCK_${codeBlocks.length - 1}__`;
-  });
-
-  // Protect inline code
-  const inlineCodes: string[] = [];
-  html = html.replace(/`([^`]+)`/g, (_, code) => {
-    inlineCodes.push(`<code>${escapeHtml(code)}</code>`);
-    return `__INLINECODE_${inlineCodes.length - 1}__`;
-  });
-
-  // Bold
-  html = html.replace(/\*\*([^*]+?)\*\*/g, "<strong>$1</strong>");
-  // Italic
-  html = html.replace(/(?<!\*)\*(?!\*)([^*]+?)(?<!\*)\*(?!\*)/g, "<em>$1</em>");
-  // Links
-  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
-  // Newlines to <br>
-  html = html.replace(/\n/g, "<br>");
-
-  // Restore code blocks and inline code
-  html = html.replace(/__CODEBLOCK_(\d+)__/g, (_, idx) => codeBlocks[parseInt(idx, 10)]);
-  html = html.replace(/__INLINECODE_(\d+)__/g, (_, idx) => inlineCodes[parseInt(idx, 10)]);
-
-  return { body: text, formattedBody: html };
+  return { body: source, formattedBody: md.renderer.render(tokens, md.options, env) };
 }
 
 /**

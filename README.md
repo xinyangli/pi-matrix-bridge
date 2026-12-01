@@ -241,6 +241,63 @@ npm run lint         # biome lint
 npm run lint:fix     # biome lint with auto-fix
 ```
 
+## Local changes
+
+This tree tracks [rolznz/pi-matrix-bridge](https://github.com/rolznz/pi-matrix-bridge)
+and diverges from it on purpose. The fork is not a packaging-only branch: Matrix
+transport behaviour, host integration, and the operator workflow all get modified as
+needed. Every divergence is listed below with its rationale, so `git diff` against
+upstream always has a written answer.
+
+The current entries:
+
+### Markdown rendering (`src/transports/matrix-utils.ts`)
+
+The stock `formatForMatrix` was a twenty-line regex chain: no HTML escaping, so model
+output could inject raw markup; no headings, lists, tables, or blockquotes; an
+unconditional `\n` to `<br>`; and a bold pattern that collapses on nesting. It is
+replaced by a [markdown-it](https://github.com/markdown-it/markdown-it) backed
+renderer, pinned at 15.0.3:
+
+- CommonMark plus GFM tables and `~~strikethrough~~`, with `breaks: true` (Matrix
+  collapses softbreaks, so single newlines have to stay line breaks).
+- `html: false`, so all non-markup text is escaped before it reaches the event.
+- Output restricted to the `org.matrix.custom.html` allowlist: `s` renders as `del`,
+  images degrade to their alt text, links keep only a sanitized `href`, and
+  `javascript:` / `vbscript:` / `data:` / `file:` schemes are dropped while the link
+  label survives.
+- `body` stays the original markdown for clients without HTML support;
+  `formattedBody` is omitted when there is nothing to format.
+
+### Nix packaging (`default.nix`)
+
+`omp install npm:pi-matrix-bridge` cannot complete on NixOS: the transitive
+`@matrix-org/matrix-sdk-crypto-nodejs` delivers its native module through a postinstall
+download that omp's bun installer never runs, so validation fails. `default.nix`
+compiles that module from source and, in the same derivation, builds the extension
+from this repo's `src/` with `tsc`. The `@earendil-works/pi-*` peers are installed
+only so `tsc` can resolve host types, then stripped from the shipped tree, where the
+omp host provides them at runtime.
+
+```bash
+nix-build default.nix                     # produces ./result
+```
+
+`dist/` is a build artifact (`npm run build`); it is never edited by hand and is not
+committed.
+
+### Verification for any local change
+
+Both entry points must stay green before pushing:
+
+```bash
+npm test                                  # vitest suite
+npm run build                             # tsc -> dist/
+nix-build default.nix                     # full derivation
+```
+
+Neither touches a running bridge; a restart picks up the new tree.
+
 ## Credits
 
 Forked from [tintinweb/pi-messenger-bridge](https://github.com/tintinweb/pi-messenger-bridge) by tintinweb and contributors (MIT). This fork strips it down to Matrix only.

@@ -12,7 +12,7 @@
     "image": "https://github.com/rolznz/pi-matrix-bridge/raw/master/media/screenshot.png"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc -p tsconfig.build.json",
     "watch": "tsc --watch",
     "clean": "rm -rf dist",
     "prepublishOnly": "npm run lint && npm run typecheck && npm run build",
@@ -63,7 +63,8 @@
     "@earendil-works/pi-tui": ">=0.74"
   },
   "dependencies": {
-    "matrix-bot-sdk": "^0.8.0"
+    "matrix-bot-sdk": "^0.8.0",
+    "markdown-it": "^15.0.3"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.14",

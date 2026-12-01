@@ -75,76 +75,164 @@ describe("escapeHtml", () => {
 
 // ─── formatForMatrix ──────────────────────────────────────────
 
-describe("formatForMatrix", () => {
-  it("returns plain body only for text without markdown", () => {
-    const result = formatForMatrix("hello world");
-    expect(result).toEqual({ body: "hello world" });
-    expect(result.formattedBody).toBeUndefined();
+describe("formatForMatrix (markdown-it)", () => {
+  const ALLOWED_TAGS = new Set([
+    "a", "blockquote", "br", "code", "del", "em",
+    "h1", "h2", "h3", "h4", "h5", "h6", "hr",
+    "li", "ol", "p", "pre", "strong",
+    "table", "tbody", "td", "th", "thead", "tr", "ul",
+  ]);
+
+  function formatted(text: string): string {
+    const result = formatForMatrix(text);
+    expect(result.body).toBe(text);
+    expect(typeof result.formattedBody, `expected formattedBody for: ${text}`).toBe("string");
+    return result.formattedBody as string;
+  }
+
+  function plain(text: string): void {
+    expect(formatForMatrix(text)).toEqual({ body: text });
+  }
+
+  function expectAllowlisted(html: string): void {
+    for (const match of html.matchAll(/<\/?([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>/g)) {
+      expect(ALLOWED_TAGS.has(match[1].toLowerCase()), `unexpected tag <${match[1]}> in: ${html}`).toBe(true);
+    }
+    expect(/\sstyle=/.test(html)).toBe(false);
+  }
+
+  it("plain text passes through without formattedBody", () => {
+    plain("hello world, 50% done");
+    plain("snake_case_name");
+    plain("issue #42 is fixed");
+    plain("2 * 3 = 6");
+    plain("");
   });
 
-  it("converts **bold** to <strong>", () => {
-    const result = formatForMatrix("this is **bold** text");
-    expect(result.body).toBe("this is **bold** text");
-    expect(result.formattedBody).toContain("<strong>bold</strong>");
+  it("nested emphasis resolves like CommonMark", () => {
+    expect(formatted("**b *i***")).toBe("<p><strong>b <em>i</em></strong></p>\n");
   });
 
-  it("converts *italic* to <em>", () => {
-    const result = formatForMatrix("this is *italic* text");
-    expect(result.formattedBody).toContain("<em>italic</em>");
+  it("intra-word underscores are literal", () => {
+    expect(formatted("**b** snake_case_name")).toBe("<p><strong>b</strong> snake_case_name</p>\n");
   });
 
-  it("does not confuse **bold** with *italic*", () => {
-    const result = formatForMatrix("**bold** and *italic*");
-    expect(result.formattedBody).toContain("<strong>bold</strong>");
-    expect(result.formattedBody).toContain("<em>italic</em>");
+  it("GFM table with inline formatting", () => {
+    expect(formatted("| Name | Value |\n| --- | --- |\n| a | **b** |")).toBe(
+      "<table>\n<thead>\n<tr>\n<th>Name</th>\n<th>Value</th>\n</tr>\n</thead>\n" +
+        "<tbody>\n<tr>\n<td>a</td>\n<td><strong>b</strong></td>\n</tr>\n</tbody>\n</table>\n"
+    );
   });
 
-  it("converts [text](url) to <a href>", () => {
-    const result = formatForMatrix("click [here](https://example.com)");
-    expect(result.formattedBody).toContain('<a href="https://example.com">here</a>');
+  it("nested unordered/ordered lists", () => {
+    expect(formatted("- one\n- two\n  1. a\n  2. b")).toBe(
+      "<ul>\n<li>one</li>\n<li>two\n<ol>\n<li>a</li>\n<li>b</li>\n</ol>\n</li>\n</ul>\n"
+    );
   });
 
-  it("converts newlines to <br>", () => {
-    const result = formatForMatrix("line *one*\nline two");
-    expect(result.formattedBody).toContain("<br>");
+  it("fenced code keeps language and escapes < and &", () => {
+    const output = formatted("```js\nconst a = 1 < 2 && 3;\n```");
+    expect(output).toBe('<pre><code class="language-js">const a = 1 &lt; 2 &amp;&amp; 3;\n</code></pre>\n');
+    expect(output).not.toContain("<br>");
   });
 
-  it("protects inline code from markdown conversion", () => {
-    const result = formatForMatrix("use `**not bold**` here");
-    expect(result.formattedBody).toContain("<code>");
-    expect(result.formattedBody).not.toContain("<strong>not bold</strong>");
+  it("inline code is not re-interpreted", () => {
+    expect(formatted("use `**not bold** & <x>` here")).toBe(
+      "<p>use <code>**not bold** &amp; &lt;x&gt;</code> here</p>\n"
+    );
   });
 
-  it("protects code blocks from markdown conversion", () => {
-    const result = formatForMatrix("```\n**not bold**\n```");
-    expect(result.formattedBody).toContain("<pre><code>");
-    expect(result.formattedBody).not.toContain("<strong>");
+  it("strikethrough renders as <del>, never <s>", () => {
+    const output = formatted("~~gone~~");
+    expect(output).toBe("<p><del>gone</del></p>\n");
+    expect(output).not.toContain("<s>");
   });
 
-  it("adds language class to code blocks", () => {
-    const result = formatForMatrix("```typescript\nconst x = 1;\n```");
-    expect(result.formattedBody).toContain('class="language-typescript"');
+  it("link hrefs are escaped", () => {
+    expect(formatted("[docs](https://example.com/?a=1&b=2)")).toBe(
+      '<p><a href="https://example.com/?a=1&amp;b=2">docs</a></p>\n'
+    );
   });
 
-  it("escapes HTML inside code blocks", () => {
-    const result = formatForMatrix("```\n<script>alert('xss')</script>\n```");
-    expect(result.formattedBody).toContain("&lt;script&gt;");
-    expect(result.formattedBody).not.toContain("<script>");
+  it("javascript: link keeps its label and loses the anchor", () => {
+    const output = formatted("[x](javascript:alert(1))");
+    expect(output).toBe("<p>x</p>\n");
+    expect(output).not.toContain("href");
+    expect(output.toLowerCase()).not.toContain("javascript:");
   });
 
-  it("escapes HTML inside inline code", () => {
-    const result = formatForMatrix("use `<div>` tag");
-    expect(result.formattedBody).toContain("&lt;div&gt;");
+  it("data: and file: links are dropped the same way", () => {
+    expect(formatted("[x](data:text/html,hi)")).toBe("<p>x</p>\n");
+    expect(formatted("[x](file:///etc/passwd)")).toBe("<p>x</p>\n");
   });
 
-  it("preserves original text as body even when formatted", () => {
-    const original = "**bold** and `code`";
-    const result = formatForMatrix(original);
-    expect(result.body).toBe(original);
+  it("images are neutralised without external loads", () => {
+    const output = formatted("![alt text](https://example.com/x.png)");
+    expect(output).toBe("<p>alt text</p>\n");
+    expect(output).not.toContain("<img");
+  });
+
+  it("ATX headings", () => {
+    expect(formatted("# Title\n\n## Sub *x*")).toBe("<h1>Title</h1>\n<h2>Sub <em>x</em></h2>\n");
+  });
+
+  it("blockquote", () => {
+    expect(formatted("> quote **bold**")).toBe(
+      "<blockquote>\n<p>quote <strong>bold</strong></p>\n</blockquote>\n"
+    );
+  });
+
+  it("horizontal rule", () => {
+    expect(formatted("a\n\n---\n\nb")).toBe("<p>a</p>\n<hr>\n<p>b</p>\n");
+  });
+
+  it("breaks:true turns a single newline into <br>", () => {
+    expect(formatted("line1\nline2")).toBe("<p>line1<br>\nline2</p>\n");
+  });
+
+  it("raw HTML is escaped, never emitted", () => {
+    const output = formatted("**x** <script>alert(1)</script>");
+    expect(output).toBe("<p><strong>x</strong> &lt;script&gt;alert(1)&lt;/script&gt;</p>\n");
+    expect(output).not.toContain("<script");
+  });
+
+  it("realistic agent reply with heading, table, fence and list", () => {
+    const markdown = [
+      "## Run summary",
+      "",
+      "The build **succeeded** with `42` tests:",
+      "",
+      "| Check | Result |",
+      "| --- | --- |",
+      "| build | **pass** |",
+      "| tests | `42 passed` |",
+      "",
+      "1. artifact pushed",
+      "2. tagged as ~~v0.1~~ v0.2",
+      "",
+      "```sh",
+      "nix-build ./pi-matrix-bridge -A 'x < y'",
+      "```",
+      "",
+      "> regression suite is green",
+    ].join("\n");
+
+    const output = formatted(markdown);
+    expect(output.startsWith("<h2>Run summary</h2>\n")).toBe(true);
+    expect(output).toContain("<strong>succeeded</strong> with <code>42</code> tests");
+    expect(output).toContain(
+      "<table>\n<thead>\n<tr>\n<th>Check</th>\n<th>Result</th>\n</tr>\n</thead>\n" +
+        "<tbody>\n<tr>\n<td>build</td>\n<td><strong>pass</strong></td>\n</tr>\n" +
+        "<tr>\n<td>tests</td>\n<td><code>42 passed</code></td>\n</tr>\n</tbody>\n</table>"
+    );
+    expect(output).toContain("<ol>\n<li>artifact pushed</li>\n<li>tagged as <del>v0.1</del> v0.2</li>\n</ol>");
+    expect(output).toContain(
+      '<pre><code class="language-sh">nix-build ./pi-matrix-bridge -A \'x &lt; y\'\n</code></pre>'
+    );
+    expect(output).toContain("<blockquote>\n<p>regression suite is green</p>\n</blockquote>");
+    expectAllowlisted(output);
   });
 });
-
-// ─── shouldSkipEvent ──────────────────────────────────────────
 
 describe("shouldSkipEvent", () => {
   const botUserId = "@bot:matrix.org";
@@ -301,19 +389,17 @@ describe("formatForMatrix properties", () => {
   it("body always equals original input (preservation)", () => {
     fc.assert(
       fc.property(fc.string(), (text) => {
-        const result = formatForMatrix(text);
-        expect(result.body).toBe(text);
+        expect(formatForMatrix(text).body).toBe(text);
       })
     );
   });
 
-  it("formattedBody is undefined when no markdown chars present", () => {
-    // Generate strings that don't contain markdown-triggering chars
-    const noMarkdown = fc.string().filter((s) => !/[*_`#[]/.test(s));
+  it("does not emit a formattedBody for plain words", () => {
+    const words = fc.array(fc.constantFrom("alpha", "beta", "gamma", "42", ",", "."), { maxLength: 8 });
     fc.assert(
-      fc.property(noMarkdown, (text) => {
-        const result = formatForMatrix(text);
-        expect(result.formattedBody).toBeUndefined();
+      fc.property(words, (parts) => {
+        const text = parts.join(" ");
+        expect(formatForMatrix(text).formattedBody).toBeUndefined();
       })
     );
   });
