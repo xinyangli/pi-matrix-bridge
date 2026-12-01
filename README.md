@@ -274,6 +274,31 @@ renderer, pinned at 15.0.3:
 - `body` stays the original markdown for clients without HTML support;
   `formattedBody` is omitted when there is nothing to format.
 
+### Host command passthrough (`src/host-commands.ts`)
+
+A Matrix message that starts with a known `!command` runs a session action through the
+omp extension API. The set is fixed, because that is all an extension can call:
+
+| Input | Result |
+|---|---|
+| `!compact [instructions]` | `ctx.compact(...)`; reply reports completion or the host error |
+| `!model <provider/model or role>` | `ctx.models.resolve()` then `pi.setModel()`; bare form reports the live model |
+| `!thinking <level>` | `pi.setThinkingLevel()`; replies with the level read back after clamping |
+
+Everything else is an ordinary chat message: unknown `!text` and all `/text`,
+including built-ins like `/clear`. omp 18.13.1 pins `expandPromptTemplates: false`
+inside `sendUserMessage` and only dispatches its built-in registry from the TUI/RPC
+input layer, so there is no command to forward anyway.
+
+`!` is also the bridge's alternate admin prefix, so `!help` stays an admin command:
+`challenge-auth` consumes it before `onMessage` runs.
+
+`src/index.ts` calls the dispatcher before the normal `sendUserMessage` forwarding,
+using a narrow view of the host context. The published `@earendil-works/pi-*`
+typings can lag the runtime host, so the members the bridge calls (`ctx.models`,
+instruction text for `compact`) are declared in one place instead of scattering
+casts.
+
 ### Nix packaging (`default.nix`)
 
 `omp install npm:pi-matrix-bridge` cannot complete on NixOS: the transitive

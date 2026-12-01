@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { ChallengeAuth } from "./auth/challenge-auth.js";
 import { loadConfig, saveConfig, shouldAutoConnect } from "./config.js";
 import { extractTextFromMessage, extractThinkingFromMessage, formatToolCall, formatToolResult, hasToolCalls, splitMessage } from "./formatting.js";
+import { handleHostCommand, isHostCommand } from "./host-commands.js";
 import { acquireLock, releaseLock } from "./lock.js";
 import { TransportManager } from "./transports/manager.js";
 import { MatrixProvider } from "./transports/matrix.js";
@@ -18,6 +19,24 @@ interface StreamState {
   msgId: string | null;
   lastText: string;
   lastEditAt: number;
+}
+
+/**
+ * The host surface the command dispatcher calls. The published peer typings are
+ * older than the runtime host (omp 18.13), which exposes `ctx.models` and takes
+ * instruction text for `compact`. This view names exactly what the bridge uses,
+ * so the version drift stays in one cast instead of leaking through the code.
+ */
+interface HostCommandContext {
+  compact(instructions?: string): Promise<void> | void;
+  models: { resolve(spec: string): { provider: string; id: string } | undefined };
+  model: { provider: string; id: string } | undefined;
+}
+
+interface HostCommandSession {
+  setModel(model: { provider: string; id: string }): Promise<boolean>;
+  getThinkingLevel(): string;
+  setThinkingLevel(level: string): void;
 }
 
 /**
@@ -260,6 +279,34 @@ export default function (pi: ExtensionAPI): void {
         username: msg.username,
         messageId: msg.messageId,
       };
+
+      // Known "!commands" run a host session action; everything else (unknown
+      // "!text", all "/text") keeps flowing through sendUserMessage. Bridge
+      // admin commands ("!help", ...) never reach this point: the auth layer
+      // consumes them first.
+      if (isHostCommand(msg.content)) {
+        const hostCtx = ctx as unknown as HostCommandContext;
+        const hostSession = pi as unknown as HostCommandSession;
+        transportManager.stopTyping(msg.chatId, msg.transport).catch(() => {});
+        void handleHostCommand(
+          msg.content,
+          {
+            compact: (instructions) => hostCtx.compact(instructions),
+            resolveModel: (spec) => hostCtx.models.resolve(spec),
+            getModel: () => hostCtx.model,
+            setModel: (model) => hostSession.setModel(model),
+            getThinkingLevel: () => hostSession.getThinkingLevel(),
+            setThinkingLevel: (level) => hostSession.setThinkingLevel(level),
+          },
+          (text) => transportManager.sendMessage(msg.chatId, msg.transport, text)
+        ).catch((err) =>
+          ctx.ui.notify(
+            `❌ Host command failed: ${err instanceof Error ? err.message : String(err)}`,
+            "error"
+          )
+        );
+        return;
+      }
 
       const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${msg.content}`;
       // Only queue as a follow-up when the agent is mid-turn — that's the case
