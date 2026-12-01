@@ -410,10 +410,64 @@ it("/bind outside a thread is a usage error, not a forwarded message", async () 
   assert.equal(registry.all().length, 0);
 });
 
-it("/bind with an argument is rejected (bind uses the pi session id)", async () => {
-  const { router, calls } = makeRouter();
-  await router.handle(msg("/bind s2", { threadRootId: ROOT }));
-  assert.match(calls.sent[0].text, /takes no arguments/);
+it("/bind <session-id> is handled only by the named session", async () => {
+  const sessions = () => [{ sessionId: "s1" }, { sessionId: "s2" }];
+  const a = makeRouter({ ownSessionId: "s1", listSessions: sessions });
+  const b = makeRouter({ ownSessionId: "s2", listSessions: sessions });
+  await a.router.handle(msg("/bind s2", { threadRootId: ROOT }));
+  await b.router.handle(msg("/bind s2", { threadRootId: ROOT }));
+
+  assert.equal(a.calls.sent.length, 0);
+  assert.equal(a.registry.all().length, 0);
+  assert.equal(b.calls.sent.length, 1);
+  assert.match(b.calls.sent[0].text, /Bound this thread to session `s2`/);
+  assert.equal(b.registry.getBySession("s2").rootEventId, ROOT);
+});
+
+it("/bind with an unknown session id gets one elected error", async () => {
+  const claimed = new Set();
+  const claimCommand = (id) => {
+    if (claimed.has(id)) return false;
+    claimed.add(id);
+    return true;
+  };
+  const a = makeRouter({
+    ownSessionId: "s1",
+    listSessions: () => [{ sessionId: "s1" }],
+    claimCommand,
+  });
+  const b = makeRouter({
+    ownSessionId: "s2",
+    listSessions: () => [{ sessionId: "s1" }],
+    claimCommand,
+  });
+  await a.router.handle(msg("/bind missing", { threadRootId: ROOT }));
+  await b.router.handle(msg("/bind missing", { threadRootId: ROOT }));
+  assert.equal(a.calls.sent.length + b.calls.sent.length, 1);
+  const sent = [...a.calls.sent, ...b.calls.sent][0];
+  assert.match(sent.text, /No running bridge session has id `missing`/);
+});
+
+it("no-argument /bind in an unbound thread binds exactly one instance", async () => {
+  const claimed = new Set();
+  const claimCommand = (id) => {
+    if (claimed.has(id)) return false;
+    claimed.add(id);
+    return true;
+  };
+  const a = makeRouter({ ownSessionId: "s1", claimCommand });
+  const b = makeRouter({ ownSessionId: "s2", claimCommand });
+  await a.router.handle(msg("/bind", { threadRootId: ROOT }));
+  await b.router.handle(msg("/bind", { threadRootId: ROOT }));
+  const bound = [...a.registry.all(), ...b.registry.all()];
+  assert.equal(bound.length, 1);
+  assert.equal(a.calls.sent.length + b.calls.sent.length, 1);
+});
+
+it("/bind with extra arguments is a usage error", async () => {
+  const { router, calls } = makeRouter({ listSessions: () => [{ sessionId: "s1" }] });
+  await router.handle(msg("/bind s1 extra", { threadRootId: ROOT }));
+  assert.match(calls.sent[0].text, /optional session id/);
   assert.equal(calls.forwarded.length, 0);
 });
 
@@ -423,8 +477,19 @@ it("/bind refuses a thread bound to another live session", async () => {
     registry,
     isSessionLive: (id) => id === "s2",
   });
-  await router.handle(msg("/bind", { threadRootId: ROOT }));
+  await router.handle(msg("/bind s1", { threadRootId: ROOT }));
   assert.match(calls.sent[0].text, /already bound to running session/);
+  assert.equal(registry.get(ROOM, ROOT).sessionId, "s2");
+});
+
+it("no-argument /bind leaves a live owner's thread to that instance", async () => {
+  const registry = new BindingRegistry([binding({ sessionId: "s2" })]);
+  const { router, calls } = makeRouter({
+    registry,
+    isSessionLive: (id) => id === "s2",
+  });
+  await router.handle(msg("/bind", { threadRootId: ROOT }));
+  assert.equal(calls.sent.length, 0);
   assert.equal(registry.get(ROOM, ROOT).sessionId, "s2");
 });
 

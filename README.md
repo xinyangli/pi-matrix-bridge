@@ -309,7 +309,11 @@ session. That is replaced with default-deny thread routing:
   Ignored input costs no turn; a room gets at most one quiet hint per process.
 - The mapping is **one-to-one**: a pi session id owns at most one thread. `/bind`
   in a new thread moves that session's binding, so later messages and replies
-  follow the new thread; the old thread stops reaching the session. `/bind`,
+  follow the new thread; the old thread stops reaching the session.
+  `/bind <session-id>` names the owning session explicitly; only that session's
+  process binds and replies, which is how you choose among several running
+  sessions. `/bind` with no argument binds the current thread to whichever
+  instance answers first, so use the id form when the choice matters. `/bind`,
   `/unbind`, `/list`, and `/stop` are bridge commands, parsed before forwarding
   and never sent to the agent. `/help` lists them.
 - Host commands (`!compact`, `!model`, `!thinking`) also run only when the

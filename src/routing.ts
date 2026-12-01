@@ -527,7 +527,7 @@ export function formatThreadHelp(ownSessionId: string): string {
     "",
     `This bridge instance serves session \`${ownSessionId}\`. Only messages inside threads bound to it are forwarded.`,
     "",
-    "• `/bind` — Bind this thread to this session",
+    "• `/bind [session-id]` — Bind this thread to a session (default: this one)",
     "• `/unbind` — Unbind this thread",
     "• `/list` — List every running bridge session and its thread binding",
     "• `/stop` — Interrupt this thread's turn",
@@ -652,22 +652,74 @@ export class ThreadRouter {
     this.deps.refreshBindings?.();
 
     // Commands with no owning thread have no session to answer them. Elect one
-    // process per event so several instances do not reply in unison. `/bind` is
-    // excluded: its session argument already selects the answering instance.
-    const canAnswerUnowned =
-      binding !== undefined ||
-      this.deps.claimCommand?.(message.messageId) !== false;
-    if (!binding && command.name !== "bind" && !canAnswerUnowned) return;
+    // process per event so several instances do not reply in unison. `/bind`
+    // handles its own election below: an explicit session id selects the target
+    // instance, while the no-argument form and errors need one elected answerer.
+    if (
+      !binding &&
+      command.name !== "bind" &&
+      this.deps.claimCommand?.(message.messageId) === false
+    ) {
+      return;
+    }
 
     switch (command.name) {
       case "bind": {
-        if (command.args.length > 0) {
-          await this.reply(
-            message,
-            thread,
-            `\`/bind\` takes no arguments; it binds this thread to this instance's session (\`${this.deps.ownSessionId}\`).`
-          );
+        const [targetId, ...extra] = command.args;
+        const targetLive =
+          !targetId ||
+          (this.deps.listSessions?.().some((s) => s.sessionId === targetId) ??
+            false);
+        const elect = () =>
+          this.deps.claimCommand?.(message.messageId) !== false;
+
+        if (extra.length > 0) {
+          // Answer a malformed command once: from the named session when it is
+          // this instance, otherwise from one elected instance.
+          if (targetId === this.deps.ownSessionId || (!targetLive && elect())) {
+            await this.reply(
+              message,
+              thread,
+              "`/bind` takes an optional session id: `/bind` or `/bind <session-id>`."
+            );
+          }
           return;
+        }
+        if (targetId && targetId !== this.deps.ownSessionId) {
+          // Another instance owns that id and will answer. If no live bridge
+          // session has it, one elected instance explains the miss.
+          if (!targetLive && this.deps.listSessions && elect()) {
+            await this.reply(
+              message,
+              thread,
+              `No running bridge session has id \`${targetId}\`. Run \`/list\` to see session ids.`
+            );
+          }
+          return;
+        }
+        if (!targetId) {
+          // No explicit target: the owner of an existing binding answers; a
+          // dead owner's thread, or an unbound thread, is claimed by one
+          // instance so several processes do not all bind themselves.
+          const existing = thread
+            ? this.deps.registry.get(thread.roomId, thread.rootEventId)
+            : undefined;
+          if (existing) {
+            if (
+              existing.sessionId !== this.deps.ownSessionId &&
+              this.deps.isSessionLive?.(existing.sessionId)
+            ) {
+              return;
+            }
+            if (
+              existing.sessionId !== this.deps.ownSessionId &&
+              !elect()
+            ) {
+              return;
+            }
+          } else if (!elect()) {
+            return;
+          }
         }
         if (!thread) {
           await this.reply(
