@@ -414,7 +414,7 @@ _Commands accept either a \`/\` or \`!\` prefix (e.g. \`/help\` or \`!help\`)._
 *Threads (Matrix; not forwarded to the agent):*
 • \`/bind\` — Bind this session to the current thread (moves an existing binding)
 • \`/unbind\` — Unbind the current thread
-• \`/list\` — List thread bindings, owners and last activity
+• \`/list\` — List running bridge sessions and their thread bindings
 • \`/stop\` — Interrupt this thread's turn
 
 Only messages inside a bound thread are forwarded. Main-timeline messages are ignored.

@@ -324,6 +324,12 @@ session. That is replaced with default-deny thread routing:
   are atomic and merge other sessions from disk. A **resumed** session keeps the
   same id, so it reloads its thread and can keep sending there. A genuinely new
   session id never inherits an old session's binding.
+- `/list` reports every live bridge session, including sessions with no thread
+  binding. Each loaded extension registers its session id and PID in
+  `~/.pi/matrix-bridge-sessions/` (override the directory with
+  `PI_MATRIX_BRIDGE_SESSIONS_DIR`); entries from dead processes are removed when
+  the directory is read. Bound threads whose owner is gone stay visible as
+  `not running` instead of disappearing.
 - If the owning session is no longer running, `/bind` takes the thread over (this
   is how a new session adopts an old thread) and `/unbind` can release it.
 - A redacted thread root keeps its event id. The binding is not dropped; `/list`

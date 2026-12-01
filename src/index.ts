@@ -8,6 +8,11 @@ import { extractTextFromMessage, extractThinkingFromMessage, formatToolCall, for
 import { handleHostCommand, isHostCommand } from "./host-commands.js";
 import { acquireLock, isSessionLocked, releaseLock } from "./lock.js";
 import {
+  listSessions,
+  registerSession,
+  unregisterSession,
+} from "./presence.js";
+import {
   BindingRegistry,
   ThreadRouter,
   readBindingsFile,
@@ -272,7 +277,12 @@ export default function (pi: ExtensionAPI): void {
     // Thread routing state. pi's session id is the only session identity: a
     // binding is served by the process whose id matches, and a new session id
     // never resurrects an old session's bindings.
-    sessionId = ctx.sessionManager.getSessionId();
+    const nextSessionId = ctx.sessionManager.getSessionId();
+    if (sessionId !== "unknown" && sessionId !== nextSessionId) {
+      unregisterSession(sessionId);
+    }
+    sessionId = nextSessionId;
+    registerSession(sessionId);
     bindingsPath = resolveBindingsPath(config.bindingsPath);
     bindings = new BindingRegistry(readBindingsFile(bindingsPath));
 
@@ -284,6 +294,7 @@ export default function (pi: ExtensionAPI): void {
         bindings.mergeForeign(readBindingsFile(bindingsPath), sessionId);
       },
       isSessionLive: isSessionLocked,
+      listSessions,
       claimCommand: claimCommandOnce,
       send: async (transport, roomId, text, threadRootId) => {
         await transportManager.sendMessage(roomId, transport, text, threadRootId);
@@ -565,6 +576,7 @@ export default function (pi: ExtensionAPI): void {
    * Cleanup on session exit — release lock and disconnect transports
    */
   pi.on("session_shutdown", async (_event, _context) => {
+    unregisterSession(sessionId);
     await transportManager.disconnectAll();
     releaseLock(sessionId);
   });

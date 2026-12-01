@@ -47,6 +47,7 @@ function makeRouter({
   pending = null,
   claimCommand,
   isSessionLive,
+  listSessions,
 } = {}) {
   const calls = {
     sent: [],
@@ -87,6 +88,7 @@ function makeRouter({
     },
     claimCommand,
     isSessionLive,
+    listSessions,
     now: () => NOW,
   };
   return { router: new ThreadRouter(deps), registry, calls, deps };
@@ -327,19 +329,33 @@ it("serialize/parse round-trips and drops malformed entries", () => {
   );
 });
 
-it("formatBindingList renders one row per session with owner and activity", () => {
+it("formatBindingList renders every session, including unbound ones", () => {
   const table = formatBindingList(
     [
       binding(),
       binding({ rootEventId: ROOT2, sessionId: "s2" }),
     ],
-    { ownSessionId: "s1", isSessionLive: (id) => id === "s1" }
+    {
+      ownSessionId: "s1",
+      sessions: [{ sessionId: "s1" }, { sessionId: "s2" }, { sessionId: "s3" }],
+    }
   );
-  assert.match(table, /\| Thread root \| Room \| Session id \| Last activity \| Owner \|/);
+  assert.match(table, /\| Session id \| Bound thread \| Room \| Last activity \| Status \|/);
   assert.match(table, /\$root:hs/);
   assert.match(table, /2026-01-02 03:04:05Z/);
   assert.match(table, /✅ this instance/);
-  assert.match(table, /other session \(`s2`\) — not running/);
+  assert.match(table, /`s2` \| `\$root2:hs` \| `!room:hs` \| 2026-01-02 03:04:05Z \| running/);
+  assert.match(table, /`s3` \| — \| — \| — \| running/);
+});
+
+it("formatBindingList keeps a bound session whose process is gone visible", () => {
+  const table = formatBindingList([binding({ sessionId: "s2" })], {
+    ownSessionId: "s1",
+    sessions: [],
+    isSessionLive: () => false,
+  });
+  assert.match(table, /`s2`/);
+  assert.match(table, /not running/);
 });
 
 it("hint is sent at most once per room per process", async () => {
@@ -520,7 +536,7 @@ it("/list in a bound thread returns the markdown table", async () => {
   const { router, calls } = makeRouter({ registry });
   await router.handle(msg("/list", { threadRootId: ROOT }));
   assert.equal(calls.forwarded.length, 0);
-  assert.match(calls.sent[0].text, /\| Thread root \|/);
+  assert.match(calls.sent[0].text, /\| Session id \| Bound thread \|/);
   assert.equal(calls.sent[0].root, ROOT);
 });
 
@@ -634,7 +650,19 @@ it("/list refreshes other sessions before rendering", async () => {
   deps.refreshBindings = () => registry.mergeForeign([other], "s1");
   await router.handle(msg("/list"));
   assert.match(calls.sent[0].text, /\$other/);
-  assert.match(calls.sent[0].text, /other session \(`s2`\)/);
+  assert.match(calls.sent[0].text, /`s2`/);
+});
+
+it("/list includes live sessions that have no binding", async () => {
+  const registry = new BindingRegistry([binding()]);
+  const { router, calls } = makeRouter({
+    registry,
+    listSessions: () => [{ sessionId: "s1" }, { sessionId: "s3" }],
+  });
+  await router.handle(msg("/list", { threadRootId: ROOT }));
+  assert.equal(calls.forwarded.length, 0);
+  assert.match(calls.sent[0].text, /`s1`/);
+  assert.match(calls.sent[0].text, /`s3` \| — \| — \| — \| running/);
 });
 
 it("only one instance answers a global /list outside a bound thread", async () => {

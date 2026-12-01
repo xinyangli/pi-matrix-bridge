@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binding, and can take an inactive thread over with `/bind`. Multiple bridge
   instances can share one Matrix account; each serves only threads owned by its
   own session id.
+- **`/list` shows unbound sessions.** Every loaded bridge extension registers its
+  session id and PID in `~/.pi/matrix-bridge-sessions/`, and `/list` reports all
+  live sessions, with `—` in the thread columns for sessions that have not bound
+  a thread. Dead-process entries are removed lazily; a binding whose owner is
+  gone remains visible as `not running`.
 
 ## [0.5.0] - 2026-06-07
 

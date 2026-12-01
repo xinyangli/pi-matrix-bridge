@@ -475,36 +475,48 @@ function displayTime(iso: string): string {
   return d.toISOString().replace("T", " ").slice(0, 19) + "Z";
 }
 
-/** Markdown table consumed by the existing Matrix renderer. */
+/**
+ * Markdown table consumed by the existing Matrix renderer. Every live bridge
+ * session is listed, bound or not, plus any binding whose owner is gone so a
+ * stale row is visible rather than silently hidden.
+ */
 export function formatBindingList(
   bindings: BridgeBinding[],
   opts: {
     ownSessionId: string;
+    /** Live bridge sessions from the presence registry. */
+    sessions?: Array<{ sessionId: string }>;
     isSessionLive?: (sessionId: string) => boolean;
   }
 ): string {
-  if (bindings.length === 0) {
-    return "No threads are bound. Create a thread, then send `/bind` in it.";
+  const bound = new Map(bindings.map((b) => [b.sessionId, b]));
+  const sessionIds = new Set<string>([
+    ...bound.keys(),
+    ...(opts.sessions ?? []).map((s) => s.sessionId),
+  ]);
+  if (sessionIds.size === 0) {
+    return "No bridge sessions are registered yet.";
   }
+
   const lines = [
-    "**Bound threads**",
+    "**Bridge sessions**",
     "",
-    "| Thread root | Room | Session id | Last activity | Owner |",
+    "| Session id | Bound thread | Room | Last activity | Status |",
     "|---|---|---|---|---|",
   ];
-  for (const b of bindings) {
-    const root = `\`${b.rootEventId}\`${b.rootRedacted ? " (root redacted)" : ""}`;
-    const owner =
-      b.sessionId === opts.ownSessionId
-        ? "✅ this instance"
-        : `other session (\`${b.sessionId}\`)${
-            opts.isSessionLive && !opts.isSessionLive(b.sessionId)
-              ? " — not running"
-              : ""
-          }`;
-    lines.push(
-      `| ${root} | \`${b.roomId}\` | \`${b.sessionId}\` | ${displayTime(b.lastActivity)} | ${owner} |`
-    );
+  for (const id of [...sessionIds].sort()) {
+    const b = bound.get(id);
+    const root = b
+      ? `\`${b.rootEventId}\`${b.rootRedacted ? " (root redacted)" : ""}`
+      : "—";
+    const room = b ? `\`${b.roomId}\`` : "—";
+    const activity = b ? displayTime(b.lastActivity) : "—";
+    const inPresence = opts.sessions?.some((s) => s.sessionId === id) ?? false;
+    const live =
+      id === opts.ownSessionId || inPresence || opts.isSessionLive?.(id) === true;
+    const status =
+      id === opts.ownSessionId ? "✅ this instance" : live ? "running" : "not running";
+    lines.push(`| \`${id}\` | ${root} | ${room} | ${activity} | ${status} |`);
   }
   return lines.join("\n");
 }
@@ -517,7 +529,7 @@ export function formatThreadHelp(ownSessionId: string): string {
     "",
     "• `/bind` — Bind this thread to this session",
     "• `/unbind` — Unbind this thread",
-    "• `/list` — List every thread binding and its owning session",
+    "• `/list` — List every running bridge session and its thread binding",
     "• `/stop` — Interrupt this thread's turn",
     "• `/help` — Show this help",
     "",
@@ -539,6 +551,8 @@ export interface ThreadRouterDeps {
   refreshBindings?: () => void;
   /** Whether another session id still owns a running bridge process. */
   isSessionLive?: (sessionId: string) => boolean;
+  /** Live bridge sessions for `/list`, including sessions without a binding. */
+  listSessions?: () => Array<{ sessionId: string }>;
   /**
    * Cross-process election for commands with no owning thread (e.g. /list in
    * the main timeline). Returns true for exactly one instance per event id.
@@ -785,6 +799,7 @@ export class ThreadRouter {
           thread,
           formatBindingList(this.deps.registry.all(), {
             ownSessionId: this.deps.ownSessionId,
+            sessions: this.deps.listSessions?.(),
             isSessionLive: this.deps.isSessionLive,
           })
         );
