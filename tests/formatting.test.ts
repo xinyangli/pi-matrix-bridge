@@ -131,14 +131,14 @@ describe('extractToolResultText', () => {
 });
 
 describe('formatToolResult', () => {
-  it('formats output under a result marker', () => {
+  it('formats output as a fenced code block under a result marker', () => {
     const result = { content: [{ type: 'text', text: 'done' }] };
-    expect(formatToolResult(result, false)).toBe('↳ done');
+    expect(formatToolResult(result, false)).toBe('↳\n```text\ndone\n```');
   });
 
-  it('marks errors', () => {
+  it('marks errors above the fence', () => {
     const result = { content: [{ type: 'text', text: 'boom' }] };
-    expect(formatToolResult(result, true)).toBe('↳ ⚠️ boom');
+    expect(formatToolResult(result, true)).toBe('↳ ⚠️\n```text\nboom\n```');
   });
 
   it('returns empty for no output (non-error)', () => {
@@ -149,9 +149,14 @@ describe('formatToolResult', () => {
     expect(formatToolResult({ content: [] }, true)).toBe('↳ ⚠️ (error)');
   });
 
-  it('truncates long output at 1500 chars', () => {
+  it('truncates long output at 1500 chars inside the fence', () => {
     const result = { content: [{ type: 'text', text: 'x'.repeat(2000) }] };
-    expect(formatToolResult(result, false).length).toBeLessThanOrEqual(1500 + 2);
+    const body = formatToolResult(result, false);
+    const prefix = '↳\n```text\n';
+    const suffix = '\n```';
+    expect(body.startsWith(prefix)).toBe(true);
+    expect(body.endsWith(suffix)).toBe(true);
+    expect(body.length).toBe(prefix.length + 1500 + suffix.length);
   });
 });
 

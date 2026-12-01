@@ -266,6 +266,11 @@ renderer, pinned at 15.0.3:
   images degrade to their alt text, links keep only a sanitized `href`, and
   `javascript:` / `vbscript:` / `data:` / `file:` schemes are dropped while the link
   label survives.
+- Every outbound message takes this path, including streamed 💭 thinking and 🔧
+  tool blocks. Tool output is additionally wrapped in a fenced `text` code block
+  (`src/formatting.ts`), because it is arbitrary program text: a `---`, `#`, or
+  `**` in a compiler error must be escaped, not parsed as markdown. The fence grows
+  past any backtick run in the payload so it cannot be closed early.
 - `body` stays the original markdown for clients without HTML support;
   `formattedBody` is omitted when there is nothing to format.
 

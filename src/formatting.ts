@@ -58,27 +58,57 @@ export function formatToolCalls(message: AssistantMessage): string {
 /**
  * Extract text from a tool result (AgentToolResult-shaped, or a plain string).
  */
-export function extractToolResultText(result: any): string {
+export function extractToolResultText(result: unknown): string {
   if (!result) return "";
   if (typeof result === "string") return result;
+  if (typeof result !== "object" || !("content" in result)) return "";
   const content = result.content;
-  if (Array.isArray(content)) {
-    return content
-      .filter((p: any) => p?.type === "text")
-      .map((p: any) => p.text ?? "")
-      .join("\n");
-  }
-  return "";
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter(isTextPart)
+    .map((part) => (typeof part.text === "string" ? part.text : ""))
+    .join("\n");
+}
+
+/** Narrow one element of an AgentToolResult `content` array to a text part. */
+function isTextPart(part: unknown): part is { type: "text"; text?: unknown } {
+  return typeof part === "object" && part !== null && "type" in part && part.type === "text";
 }
 
 /**
  * Format a tool's output, shown (truncated) under its call line.
  * Returns "" when there's nothing to show and it wasn't an error.
+ *
+ * The payload is a fenced code block, not inline markdown: tool output is
+ * arbitrary program text, so `---`, `#`, `**` or `<html>` in it must be
+ * escaped by the renderer rather than parsed. The fence is one backtick
+ * longer than the longest run in the payload (minimum 3), so payloads that
+ * contain their own fences still cannot close the block early.
  */
-export function formatToolResult(result: any, isError: boolean): string {
+export function formatToolResult(result: unknown, isError: boolean): string {
   const text = extractToolResultText(result).trim();
   if (!text) return isError ? "↳ ⚠️ (error)" : "";
-  return `↳ ${isError ? "⚠️ " : ""}${truncate(text, 1500)}`;
+  return `${isError ? "↳ ⚠️" : "↳"}\n${fenced(truncate(text, 1500))}`;
+}
+
+/**
+ * Length of the longest backtick run in `text` (0 when there is none).
+ */
+function longestBacktickRun(text: string): number {
+  let longest = 0;
+  for (const run of text.match(/`+/g) || []) {
+    longest = Math.max(longest, run.length);
+  }
+  return longest;
+}
+
+/**
+ * Wrap arbitrary text in a fenced code block whose fence is longer than any
+ * backtick run it contains, so the payload can never terminate the block.
+ */
+function fenced(text: string): string {
+  const fence = "`".repeat(Math.max(3, longestBacktickRun(text) + 1));
+  return `${fence}text\n${text}\n${fence}`;
 }
 
 /**
