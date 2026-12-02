@@ -307,15 +307,14 @@ session. That is replaced with default-deny thread routing:
 - A Matrix thread (room id + root event id) is the unit of binding. Main-timeline
   messages are never forwarded, and neither is any message in an unbound thread.
   Ignored input costs no turn; a room gets at most one quiet hint per process.
-- The mapping is **one-to-one**: a pi session id owns at most one thread. `/bind`
-  in a new thread moves that session's binding, so later messages and replies
-  follow the new thread; the old thread stops reaching the session.
-  `/bind <session-id>` names the owning session explicitly; only that session's
-  process binds and replies, which is how you choose among several running
-  sessions. `/bind` with no argument binds the current thread to whichever
-  instance answers first, so use the id form when the choice matters. `/bind`,
-  `/unbind`, `/list`, and `/stop` are bridge commands, parsed before forwarding
-  and never sent to the agent. `/help` lists them.
+- The mapping is **one-to-one**: a pi session id owns at most one thread.
+  `/bind <session-id>` binds the current thread to that session; only that
+  session's process binds and replies, which is how you choose among several
+  running sessions. Binding a new thread moves that session's existing binding,
+  so later messages and replies follow the new thread; the old thread stops
+  reaching the session. `/bind`, `/unbind`, `/list`, and `/stop` are bridge
+  commands, parsed before forwarding and never sent to the agent. `/help` lists
+  them.
 - Host commands (`!compact`, `!model`, `!thinking`) also run only when the
   message is inside a bound thread; their replies land in that thread.
 - Replies, streamed 💭 thinking, streamed response edits, tool blocks and command
@@ -325,9 +324,10 @@ session. That is replaced with default-deny thread routing:
   (MSC2676: an edit does not repeat the thread relation).
 - Bindings persist in `~/.pi/matrix-bridge-bindings.json` (override with
   `PI_MATRIX_BRIDGE_BINDINGS` or `bindingsPath`) as one row per session id. Writes
-  are atomic and merge other sessions from disk. A **resumed** session keeps the
-  same id, so it reloads its thread and can keep sending there. A genuinely new
-  session id never inherits an old session's binding.
+  are atomic and merge other sessions from disk. A **resumed/restarted** session
+  that keeps its pi session id reloads its thread automatically and needs no
+  `/bind`; bind once, then restart freely. A genuinely new session id never
+  inherits an old session's binding.
 - `/list` reports every live bridge session, including sessions with no thread
   binding. Each loaded extension registers its session id and PID in
   `~/.pi/matrix-bridge-sessions/` (override the directory with

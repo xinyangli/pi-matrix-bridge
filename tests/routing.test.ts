@@ -391,9 +391,9 @@ it("a bound-thread message is forwarded and records activity", async () => {
   assert.equal(calls.persists, 1);
 });
 
-it("/bind inside an unbound thread binds it and replies in that thread", async () => {
+it("/bind <session-id> inside an unbound thread binds it and replies in that thread", async () => {
   const { router, registry, calls } = makeRouter();
-  await router.handle(msg("/bind", { threadRootId: ROOT }));
+  await router.handle(msg("/bind s1", { threadRootId: ROOT }));
 
   assert.equal(calls.forwarded.length, 0);
   assert.equal(calls.sent.length, 1);
@@ -402,9 +402,27 @@ it("/bind inside an unbound thread binds it and replies in that thread", async (
   assert.equal(registry.getBySession("s1").rootEventId, ROOT);
 });
 
-it("/bind outside a thread is a usage error, not a forwarded message", async () => {
+it("/bind without a session id is a usage error answered once", async () => {
+  const claimed = new Set();
+  const claimCommand = (id) => {
+    if (claimed.has(id)) return false;
+    claimed.add(id);
+    return true;
+  };
+  const a = makeRouter({ ownSessionId: "s1", claimCommand });
+  const b = makeRouter({ ownSessionId: "s2", claimCommand });
+  await a.router.handle(msg("/bind", { threadRootId: ROOT }));
+  await b.router.handle(msg("/bind", { threadRootId: ROOT }));
+  assert.equal(a.calls.forwarded.length + b.calls.forwarded.length, 0);
+  assert.equal(a.calls.sent.length + b.calls.sent.length, 1);
+  const sent = [...a.calls.sent, ...b.calls.sent][0];
+  assert.match(sent.text, /requires a session id/);
+  assert.equal(a.registry.all().length + b.registry.all().length, 0);
+});
+
+it("/bind <session-id> outside a thread is a usage error, not a forwarded message", async () => {
   const { router, registry, calls } = makeRouter();
-  await router.handle(msg("/bind"));
+  await router.handle(msg("/bind s1"));
   assert.equal(calls.forwarded.length, 0);
   assert.match(calls.sent[0].text, /must be sent inside a Matrix thread/);
   assert.equal(registry.all().length, 0);
@@ -448,26 +466,10 @@ it("/bind with an unknown session id gets one elected error", async () => {
   assert.match(sent.text, /No running bridge session has id `missing`/);
 });
 
-it("no-argument /bind in an unbound thread binds exactly one instance", async () => {
-  const claimed = new Set();
-  const claimCommand = (id) => {
-    if (claimed.has(id)) return false;
-    claimed.add(id);
-    return true;
-  };
-  const a = makeRouter({ ownSessionId: "s1", claimCommand });
-  const b = makeRouter({ ownSessionId: "s2", claimCommand });
-  await a.router.handle(msg("/bind", { threadRootId: ROOT }));
-  await b.router.handle(msg("/bind", { threadRootId: ROOT }));
-  const bound = [...a.registry.all(), ...b.registry.all()];
-  assert.equal(bound.length, 1);
-  assert.equal(a.calls.sent.length + b.calls.sent.length, 1);
-});
-
 it("/bind with extra arguments is a usage error", async () => {
   const { router, calls } = makeRouter({ listSessions: () => [{ sessionId: "s1" }] });
   await router.handle(msg("/bind s1 extra", { threadRootId: ROOT }));
-  assert.match(calls.sent[0].text, /optional session id/);
+  assert.match(calls.sent[0].text, /exactly one session id/);
   assert.equal(calls.forwarded.length, 0);
 });
 
@@ -482,24 +484,13 @@ it("/bind refuses a thread bound to another live session", async () => {
   assert.equal(registry.get(ROOM, ROOT).sessionId, "s2");
 });
 
-it("no-argument /bind leaves a live owner's thread to that instance", async () => {
-  const registry = new BindingRegistry([binding({ sessionId: "s2" })]);
-  const { router, calls } = makeRouter({
-    registry,
-    isSessionLive: (id) => id === "s2",
-  });
-  await router.handle(msg("/bind", { threadRootId: ROOT }));
-  assert.equal(calls.sent.length, 0);
-  assert.equal(registry.get(ROOM, ROOT).sessionId, "s2");
-});
-
 it("/bind takes over a thread whose owning session is not running", async () => {
   const registry = new BindingRegistry([binding({ sessionId: "dead" })]);
   const { router, calls } = makeRouter({
     registry,
     isSessionLive: () => false,
   });
-  await router.handle(msg("/bind", { threadRootId: ROOT }));
+  await router.handle(msg("/bind s1", { threadRootId: ROOT }));
   assert.match(calls.sent[0].text, /Rebound this thread from inactive session/);
   assert.equal(registry.get(ROOM, ROOT).sessionId, "s1");
 });
@@ -507,7 +498,7 @@ it("/bind takes over a thread whose owning session is not running", async () => 
 it("/bind in a new thread redirects the session's binding", async () => {
   const registry = new BindingRegistry([binding()]);
   const { router, calls } = makeRouter({ registry });
-  await router.handle(msg("/bind", { threadRootId: ROOT2 }));
+  await router.handle(msg("/bind s1", { threadRootId: ROOT2 }));
 
   assert.match(calls.sent[0].text, /Moved this session's binding from thread/);
   assert.equal(registry.get(ROOM, ROOT), undefined);
@@ -517,7 +508,7 @@ it("/bind in a new thread redirects the session's binding", async () => {
 it("a redirected thread no longer reaches the session; the new one does", async () => {
   const registry = new BindingRegistry([binding()]);
   const { router, calls } = makeRouter({ registry });
-  await router.handle(msg("/bind", { threadRootId: ROOT2 }));
+  await router.handle(msg("/bind s1", { threadRootId: ROOT2 }));
   await router.handle(msg("old thread", { threadRootId: ROOT }));
   await router.handle(msg("new thread", { threadRootId: ROOT2 }));
 

@@ -23,11 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binding, and can take an inactive thread over with `/bind`. Multiple bridge
   instances can share one Matrix account; each serves only threads owned by its
   own session id.
-- **`/bind <session-id>`.** An explicit session id selects the owning instance:
-  only that process binds the current thread and replies, so several running
-  bridge sessions can be directed unambiguously. No-argument `/bind` still works
-  and is elected across instances; malformed or unknown ids get one elected
-  error instead of a reply from every instance.
+- **`/bind <session-id>`.** The session id is required and selects the owning
+  instance: only that process binds the current thread and replies, so several
+  running bridge sessions can be directed unambiguously. No-argument `/bind` is
+  a usage error. A bound session reloads its persisted thread automatically when
+  it restarts with the same pi session id; a new id does not inherit the old
+  binding.
 - **`/list` shows unbound sessions.** Every loaded bridge extension registers its
   session id and PID in `~/.pi/matrix-bridge-sessions/`, and `/list` reports all
   live sessions, with `—` in the thread columns for sessions that have not bound
