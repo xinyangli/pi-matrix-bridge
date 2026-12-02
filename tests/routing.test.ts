@@ -466,10 +466,15 @@ it("/bind with an unknown session id gets one elected error", async () => {
   assert.match(sent.text, /No running bridge session has id `missing`/);
 });
 
-it("/bind with extra arguments is a usage error", async () => {
-  const { router, calls } = makeRouter({ listSessions: () => [{ sessionId: "s1" }] });
-  await router.handle(msg("/bind s1 extra", { threadRootId: ROOT }));
-  assert.match(calls.sent[0].text, /exactly one session id/);
+it("/bind ignores text after the session id as a comment", async () => {
+  const { router, registry, calls } = makeRouter({
+    listSessions: () => [{ sessionId: "s1" }],
+  });
+  await router.handle(
+    msg("/bind s1 binding this thread for the release work", { threadRootId: ROOT })
+  );
+  assert.match(calls.sent[0].text, /Bound this thread/);
+  assert.equal(registry.getBySession("s1").rootEventId, ROOT);
   assert.equal(calls.forwarded.length, 0);
 });
 

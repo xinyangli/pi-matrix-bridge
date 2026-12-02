@@ -308,9 +308,10 @@ session. That is replaced with default-deny thread routing:
   messages are never forwarded, and neither is any message in an unbound thread.
   Ignored input costs no turn; a room gets at most one quiet hint per process.
 - The mapping is **one-to-one**: a pi session id owns at most one thread.
-  `/bind <session-id>` binds the current thread to that session; only that
-  session's process binds and replies, which is how you choose among several
-  running sessions. Binding a new thread moves that session's existing binding,
+  `/bind <session-id> [comment]` binds the current thread to that session; only
+  that session's process binds and replies, which is how you choose among
+  several running sessions. Anything after the id is treated as a comment and
+  ignored. Binding a new thread moves that session's existing binding,
   so later messages and replies follow the new thread; the old thread stops
   reaching the session. `/bind`, `/unbind`, `/list`, and `/stop` are bridge
   commands, parsed before forwarding and never sent to the agent. `/help` lists

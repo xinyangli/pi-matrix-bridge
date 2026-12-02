@@ -527,7 +527,7 @@ export function formatThreadHelp(ownSessionId: string): string {
     "",
     `This bridge instance serves session \`${ownSessionId}\`. Only messages inside threads bound to it are forwarded.`,
     "",
-    "• `/bind <session-id>` — Bind this thread to that session",
+    "• `/bind <session-id> [comment]` — Bind this thread to that session",
     "• `/unbind` — Unbind this thread",
     "• `/list` — List every running bridge session and its thread binding",
     "• `/stop` — Interrupt this thread's turn",
@@ -665,7 +665,7 @@ export class ThreadRouter {
 
     switch (command.name) {
       case "bind": {
-        const [targetId, ...extra] = command.args;
+        const [targetId] = command.args;
         const elect = () =>
           this.deps.claimCommand?.(message.messageId) !== false;
         const targetLive = targetId
@@ -683,18 +683,7 @@ export class ThreadRouter {
           }
           return;
         }
-        if (extra.length > 0) {
-          // Answer a malformed command once: from the named session when it is
-          // this instance, otherwise from one elected instance.
-          if (targetId === this.deps.ownSessionId || (!targetLive && elect())) {
-            await this.reply(
-              message,
-              thread,
-              "`/bind` takes exactly one session id: `/bind <session-id>`."
-            );
-          }
-          return;
-        }
+        // Anything after the id is a comment, not another argument.
         if (targetId !== this.deps.ownSessionId) {
           // Another instance owns that id and will answer. If no live bridge
           // session has it, one elected instance explains the miss.
