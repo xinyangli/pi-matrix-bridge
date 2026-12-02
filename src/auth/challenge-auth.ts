@@ -413,6 +413,7 @@ _Commands accept either a \`/\` or \`!\` prefix (e.g. \`/help\` or \`!help\`)._
 
 *Any authorized user:*
 • \`!compact [instructions]\`, \`!model <provider/model>\`, \`!thinking <level>\`: host session commands, run in the omp session
+• \`!queue <message>\`: deliver after the current turn instead of steering into it
 • Other messages, including \`/text\` and unknown \`!text\`: ordinary chat
 • \`stop\` — Interrupt the current turn (also \`/stop\` or \`!stop\`)
 

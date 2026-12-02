@@ -308,13 +308,36 @@ export default function (pi: ExtensionAPI): void {
         return;
       }
 
+      // "!queue <text>" is the explicit after-yield path: the host holds the
+      // message until the running turn finishes. Everything else steers into a
+      // running turn, which is what a Matrix reply normally means (and avoids
+      // the #10 crash the old followUp default worked around).
+      const queued = /^!\s*queue\b\s*([\s\S]*)$/i.exec(msg.content.trim());
+      if (queued) {
+        const text = queued[1].trim();
+        if (text.length === 0) {
+          transportManager
+            .sendMessage(msg.chatId, msg.transport, "Usage: !queue <message>")
+            .catch((err) =>
+              ctx.ui.notify(`Failed to send !queue usage: ${(err as Error).message}`, "error")
+            );
+          return;
+        }
+        pi.sendUserMessage(`[📱 @${msg.username} via ${msg.transport}]: ${text}`, {
+          deliverAs: "followUp",
+        });
+        transportManager
+          .sendMessage(msg.chatId, msg.transport, "📥 Queued for after the current turn.")
+          .catch((err) =>
+            ctx.ui.notify(`Failed to send !queue ack: ${(err as Error).message}`, "error")
+          );
+        return;
+      }
+
       const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${msg.content}`;
-      // Only queue as a follow-up when the agent is mid-turn — that's the case
-      // `followUp` was added for (avoiding a crash on a message arriving during
-      // a turn, fixes #10). When idle, send normally so the message triggers a
-      // turn and renders immediately; otherwise the very first message can sit
-      // in the queue without ever showing.
-      pi.sendUserMessage(taggedMessage, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+      // Idle messages start a turn; busy ones steer the running turn. Queueing
+      // is opt-in through "!queue" so a reply does not silently wait.
+      pi.sendUserMessage(taggedMessage, ctx.isIdle() ? undefined : { deliverAs: "steer" });
     });
 
     transportManager.onError((err, transport) => {

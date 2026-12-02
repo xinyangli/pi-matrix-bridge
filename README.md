@@ -251,6 +251,15 @@ upstream always has a written answer.
 
 The current entries:
 
+### Message delivery (`src/index.ts`)
+
+A Matrix message that arrives mid-turn steers into the running turn
+(`deliverAs: "steer"`): the agent sees the reply at its next safe point instead of
+finishing the turn first. The previous default (`followUp`) parked every message
+until the turn yielded, which read as a silent hang. Explicit after-yield delivery
+is still available as `!queue <message>`; the host holds it until the current turn
+ends and the bridge acknowledges it with 📥. Idle messages start a turn normally.
+
 ### Markdown rendering (`src/transports/matrix-utils.ts`)
 
 The stock `formatForMatrix` was a twenty-line regex chain: no HTML escaping, so model
