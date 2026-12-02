@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Thread-scoped, default-deny routing.** Messages are forwarded only when they
+  arrive inside a Matrix thread bound to this bridge instance; main-timeline and
+  unbound-thread messages are dropped without consuming the session (one quiet
+  hint per room per process). `/bind`, `/unbind`, `/list`, `/help` and `/stop`
+  are bridge commands and are never forwarded. Host `!compact`/`!model`/
+  `!thinking` commands also require a bound thread and reply there. Replies,
+  streamed thinking, streamed response edits and tool blocks are sent into the
+  bound thread via `m.relates_to` (`m.thread`). The mapping is one-to-one: a pi
+  session id owns at most one thread, and `/bind` in a new thread moves that
+  binding so later traffic follows the new thread. Bindings persist atomically in
+  `~/.pi/matrix-bridge-bindings.json` as one row per session id, so a resumed
+  session (same id) reloads its thread; a new session id never inherits an old
+  binding, and can take an inactive thread over with `/bind`. Multiple bridge
+  instances can share one Matrix account; each serves only threads owned by its
+  own session id.
+- **`/bind <session-id> [comment]`.** The session id is required and selects the owning
+  instance: only that process binds the current thread and replies, so several
+  running bridge sessions can be directed unambiguously. Text after the id is a
+  comment and is ignored. No-argument `/bind` is a usage error. A bound session reloads its persisted thread automatically when
+  it restarts with the same pi session id; a new id does not inherit the old
+  binding.
+- **`/list` shows unbound sessions.** Every loaded bridge extension registers its
+  session id and PID in `~/.pi/matrix-bridge-sessions/`, and `/list` reports all
+  live sessions, with `—` in the thread columns for sessions that have not bound
+  a thread. Dead-process entries are removed lazily; a binding whose owner is
+  gone remains visible as `not running`.
+
+### Fixed
+- **Streaming edits after a thread change.** A streamed response is now tied to
+  the Matrix message/thread it was first sent to, so later edits do not drift to
+  a new thread when `/bind` redirects the session. Repeated internal
+  `turn_start` events for the same inbound message reuse that streamed message
+  instead of orphaning the partial text and posting a duplicate final answer. If
+  the binding moves mid-turn, the already-visible old message is finalized in its
+  own thread, and no new response is sent into the old, now-unbound thread.
+
 ## [0.5.0] - 2026-06-07
 
 ### Added

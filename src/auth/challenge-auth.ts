@@ -411,11 +411,18 @@ _Commands accept either a \`/\` or \`!\` prefix (e.g. \`/help\` or \`!help\`)._
 • \`/session\` — Show current session info (model, context, status)
 • \`/shutdown\` — Stop pi (restarts into a fresh session under systemd)
 
-*Any authorized user:*
+*Threads (Matrix; not forwarded to the agent):*
+• \`/bind <session-id> [comment]\` — Bind this thread to that session
+• \`/unbind\` — Unbind the current thread
+• \`/list\` — List running bridge sessions and their thread bindings
+• \`/stop\` — Interrupt this thread's turn
+
+Only messages inside a bound thread are forwarded. Main-timeline messages are ignored.
+
+*Any authorized user (inside a bound thread):*
 • \`!compact [instructions]\`, \`!model <provider/model>\`, \`!thinking <level>\`: host session commands, run in the omp session
 • \`!queue <message>\`: deliver after the current turn instead of steering into it
 • Other messages, including \`/text\` and unknown \`!text\`: ordinary chat
-• \`stop\` — Interrupt the current turn (also \`/stop\` or \`!stop\`)
 
 *Authentication:*
 • First DM to bot → 6-digit code shown in terminal

@@ -308,6 +308,73 @@ typings can lag the runtime host, so the members the bridge calls (`ctx.models`,
 instruction text for `compact`) are declared in one place instead of scattering
 casts.
 
+### Thread-scoped routing (`src/routing.ts`)
+
+The stock bridge forwards every authorized room/DM message to the one host
+session. That is replaced with default-deny thread routing:
+
+- A Matrix thread (room id + root event id) is the unit of binding. Main-timeline
+  messages are never forwarded, and neither is any message in an unbound thread.
+  Ignored input costs no turn; a room gets at most one quiet hint per process.
+- The mapping is **one-to-one**: a pi session id owns at most one thread.
+  `/bind <session-id> [comment]` binds the current thread to that session; only
+  that session's process binds and replies, which is how you choose among
+  several running sessions. Anything after the id is treated as a comment and
+  ignored. Binding a new thread moves that session's existing binding,
+  so later messages and replies follow the new thread; the old thread stops
+  reaching the session. `/bind`, `/unbind`, `/list`, and `/stop` are bridge
+  commands, parsed before forwarding and never sent to the agent. `/help` lists
+  them.
+- Host commands (`!compact`, `!model`, `!thinking`) also run only when the
+  message is inside a bound thread; their replies land in that thread.
+- Replies, streamed 💭 thinking, streamed response edits, tool blocks and command
+  acknowledgements are sent with `m.relates_to: { rel_type: "m.thread",
+  event_id: <root>, is_falling_back: true }`, so they stay in the bound thread.
+  Streamed edits are `m.replace` events targeting the already-threaded message
+  (MSC2676: an edit does not repeat the thread relation). A stream is pinned to
+  the message/thread it first used, so internal turns and a `/bind` redirect
+  cannot make later edits target a different thread; a mid-turn redirect
+  finalizes the old streamed message where it already lives.
+- Bindings persist in `~/.pi/matrix-bridge-bindings.json` (override with
+  `PI_MATRIX_BRIDGE_BINDINGS` or `bindingsPath`) as one row per session id. Writes
+  are atomic and merge other sessions from disk. A **resumed/restarted** session
+  that keeps its pi session id reloads its thread automatically and needs no
+  `/bind`; bind once, then restart freely. A genuinely new session id never
+  inherits an old session's binding.
+- `/list` reports every live bridge session, including sessions with no thread
+  binding. Each loaded extension registers its session id and PID in
+  `~/.pi/matrix-bridge-sessions/` (override the directory with
+  `PI_MATRIX_BRIDGE_SESSIONS_DIR`); entries from dead processes are removed when
+  the directory is read. Bound threads whose owner is gone stay visible as
+  `not running` instead of disappearing.
+- If the owning session is no longer running, `/bind` takes the thread over (this
+  is how a new session adopts an old thread) and `/unbind` can release it.
+- A redacted thread root keeps its event id. The binding is not dropped; `/list`
+  marks it `(root redacted)`.
+
+**What "session" means.** The extension API exposes only the host session it runs
+inside (`ctx.sessionManager`, `pi.sendUserMessage`); there is no host API for
+routing into another pi/omp session. The bridge therefore uses
+`ctx.sessionManager.getSessionId()` verbatim: one bridge instance per omp process,
+one session id per binding. Every instance receives the same Matrix events, then
+ignores threads owned by another id; only the owner serves them. This supports
+multiple processes/sessions across threads and resumed sessions, but not multiple
+sessions inside one process, and not transparent failover — if the owning process
+is down its thread waits until that session resumes, or until a new session takes
+it over with `/bind`. The connection lock is keyed by session id
+(`~/.pi/matrix-bridge-<id>.lock`), so separate sessions can connect at the same
+time. Global commands issued outside a bound thread (`/list`, `/help`) are elected
+across processes with an exclusive claim file, so only one instance answers.
+Instances sharing one bot account also share Matrix device storage — give each a
+distinct access token/device if your homeserver or E2EE setup is sensitive to
+concurrent syncs.
+
+Tests live in `tests/routing.test.ts` (pure logic, no SDK or network):
+
+```bash
+npx vitest run tests/routing.test.ts
+```
+
 ### Nix packaging (`default.nix`)
 
 `omp install npm:pi-matrix-bridge` cannot complete on NixOS: the transitive

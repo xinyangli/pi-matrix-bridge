@@ -1,13 +1,28 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import * as fs from "fs";
+import * as path from "path";
 import { ChallengeAuth } from "./auth/challenge-auth.js";
 import { loadConfig, saveConfig, shouldAutoConnect } from "./config.js";
 import { extractTextFromMessage, extractThinkingFromMessage, formatToolCall, formatToolResult, hasToolCalls, splitMessage } from "./formatting.js";
 import { handleHostCommand, isHostCommand } from "./host-commands.js";
-import { acquireLock, releaseLock } from "./lock.js";
+import { acquireLock, isSessionLocked, releaseLock } from "./lock.js";
+import {
+  listSessions,
+  registerSession,
+  unregisterSession,
+} from "./presence.js";
+import type { RoutedRemoteChat } from "./routing.js";
+import {
+  BindingRegistry,
+  readBindingsFile,
+  resolveBindingsPath,
+  ThreadRouter,
+  writeSessionBindings,
+} from "./routing.js";
 import { TransportManager } from "./transports/manager.js";
 import { MatrixProvider } from "./transports/matrix.js";
-import type { PendingRemoteChat, TransportStatus } from "./types.js";
+import type { TransportStatus } from "./types.js";
 import { openMainMenu } from "./ui/main-menu.js";
 import { createStatusWidget } from "./ui/status-widget.js";
 
@@ -19,6 +34,18 @@ interface StreamState {
   msgId: string | null;
   lastText: string;
   lastEditAt: number;
+  /** Where this streamed message lives. Kept even if pending chat changes. */
+  chat?: RoutedRemoteChat;
+  /** Matrix event that started the turn this stream belongs to. */
+  sourceMessageId?: string;
+}
+
+function resetStream(state: StreamState): void {
+  state.msgId = null;
+  state.lastText = "";
+  state.lastEditAt = 0;
+  state.chat = undefined;
+  state.sourceMessageId = undefined;
 }
 
 /**
@@ -45,9 +72,31 @@ interface HostCommandSession {
  */
 export default function (pi: ExtensionAPI): void {
   const transportManager = new TransportManager();
-  let pendingRemoteChat: PendingRemoteChat | null = null;
+  let pendingRemoteChat: RoutedRemoteChat | null = null;
+  /** Chat for the turn currently streaming; immune to pending-chat changes. */
+  let turnChat: RoutedRemoteChat | null = null;
   let auth: ChallengeAuth;
   let ctx: ExtensionContext;
+  let router: ThreadRouter | null = null;
+  let bindings: BindingRegistry = new BindingRegistry();
+  let bindingsPath = resolveBindingsPath();
+  let sessionId = "unknown";
+
+  /**
+   * First instance to create the claim file answers a global command (e.g.
+   * /list in the main timeline), so multiple bridge instances do not all reply.
+   */
+  function claimCommandOnce(eventId: string): boolean {
+    try {
+      const dir = path.join(path.dirname(bindingsPath), "matrix-bridge-command-claims");
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const safe = eventId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "event";
+      fs.writeFileSync(path.join(dir, safe), "", { flag: "wx", mode: 0o600 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   // Live streaming state — thinking and the response each get one message that's
   // edited in place as tokens arrive, so the user can read along and steer/stop.
@@ -141,7 +190,7 @@ export default function (pi: ExtensionAPI): void {
    * sends immediately; later pushes for the same stream edit the same message.
    */
   async function pushStream(
-    chat: PendingRemoteChat,
+    chat: RoutedRemoteChat,
     state: StreamState,
     text: string,
     force = false
@@ -150,10 +199,26 @@ export default function (pi: ExtensionAPI): void {
     const now = Date.now();
     if (!force && state.msgId && now - state.lastEditAt < STREAM_EDIT_THROTTLE_MS) return;
 
+    // Once a stream has chosen a room/thread, keep editing that message even if
+    // the binding moved or a newer Matrix message changed `pendingRemoteChat`.
+    const target = state.chat ?? chat;
+    state.chat = target;
+    state.sourceMessageId = target.messageId;
     if (!state.msgId) {
-      state.msgId = await transportManager.sendMessage(chat.chatId, chat.transport, text);
+      state.msgId = await transportManager.sendMessage(
+        target.chatId,
+        target.transport,
+        text,
+        target.threadRootId
+      );
     } else {
-      await transportManager.editMessage(chat.chatId, chat.transport, state.msgId, text);
+      await transportManager.editMessage(
+        target.chatId,
+        target.transport,
+        state.msgId,
+        text,
+        target.threadRootId
+      );
     }
     state.lastText = text;
     state.lastEditAt = now;
@@ -174,7 +239,7 @@ export default function (pi: ExtensionAPI): void {
    * Push the current response render to its message. `force` bypasses the edit
    * throttle (used when a tool starts/finishes, so it appears immediately).
    */
-  async function pushResponse(chat: PendingRemoteChat, force = false): Promise<void> {
+  async function pushResponse(chat: RoutedRemoteChat, force = false): Promise<void> {
     await pushStream(chat, responseStream, renderResponse(), force);
   }
 
@@ -185,8 +250,8 @@ export default function (pi: ExtensionAPI): void {
    * render (or turn_end), so nothing is lost.
    */
   async function flushResponse(): Promise<void> {
-    if (!pendingRemoteChat || streamEditInFlight) return;
-    const chat = pendingRemoteChat;
+    if (!turnChat || streamEditInFlight) return;
+    const chat = turnChat;
     streamEditInFlight = true;
     try {
       await pushResponse(chat, true);
@@ -228,6 +293,119 @@ export default function (pi: ExtensionAPI): void {
       auth.loadFromConfig(config.auth);
     }
 
+    // Thread routing state. pi's session id is the only session identity: a
+    // binding is served by the process whose id matches, and a new session id
+    // never resurrects an old session's bindings.
+    const nextSessionId = ctx.sessionManager.getSessionId();
+    if (sessionId !== "unknown" && sessionId !== nextSessionId) {
+      unregisterSession(sessionId);
+    }
+    sessionId = nextSessionId;
+    registerSession(sessionId);
+    bindingsPath = resolveBindingsPath(config.bindingsPath);
+    bindings = new BindingRegistry(readBindingsFile(bindingsPath));
+
+    router = new ThreadRouter({
+      ownSessionId: sessionId,
+      registry: bindings,
+      persist: () => writeSessionBindings(bindings.all(), sessionId, bindingsPath),
+      refreshBindings: () => {
+        bindings.mergeForeign(readBindingsFile(bindingsPath), sessionId);
+      },
+      isSessionLive: isSessionLocked,
+      listSessions,
+      claimCommand: claimCommandOnce,
+      send: async (transport, roomId, text, threadRootId) => {
+        await transportManager.sendMessage(roomId, transport, text, threadRootId);
+      },
+      stopTyping: (transport, roomId) => {
+        transportManager.stopTyping(roomId, transport).catch(() => {});
+      },
+      notify: (level, message) => ctx.ui.notify(message, level),
+      isIdle: () => ctx.isIdle(),
+      abort: () => ctx.abort(),
+      getPendingChat: () => pendingRemoteChat,
+      setPendingChat: (chat) => {
+        pendingRemoteChat = chat;
+        if (!chat) turnChat = null;
+      },
+      forward: async (msg) => {
+        // Known "!commands" run a host session action and reply in the same
+        // thread. Everything else, including unknown "!text", is chat.
+        if (isHostCommand(msg.content)) {
+          const hostCtx = ctx as unknown as HostCommandContext;
+          const hostSession = pi as unknown as HostCommandSession;
+          transportManager.stopTyping(msg.chatId, msg.transport).catch(() => {});
+          await handleHostCommand(
+            msg.content,
+            {
+              compact: (instructions) => hostCtx.compact(instructions),
+              resolveModel: (spec) => hostCtx.models.resolve(spec),
+              getModel: () => hostCtx.model,
+              setModel: (model) => hostSession.setModel(model),
+              getThinkingLevel: () => hostSession.getThinkingLevel(),
+              setThinkingLevel: (level) => hostSession.setThinkingLevel(level),
+            },
+            (text) =>
+              transportManager.sendMessage(
+                msg.chatId,
+                msg.transport,
+                text,
+                pendingRemoteChat?.threadRootId
+              )
+          );
+          if (ctx.isIdle()) {
+            pendingRemoteChat = null;
+            turnChat = null;
+          }
+          return;
+        }
+
+        // "!queue <text>" is the explicit after-yield path: the host holds the
+        // message until the running turn finishes.
+        const queued = /^!\s*queue\b\s*([\s\S]*)$/i.exec(msg.content.trim());
+        if (queued) {
+          const text = queued[1].trim();
+          if (text.length === 0) {
+            await transportManager
+              .sendMessage(
+                msg.chatId,
+                msg.transport,
+                "Usage: !queue <message>",
+                pendingRemoteChat?.threadRootId
+              )
+              .catch((err) =>
+                ctx.ui.notify(`Failed to send !queue usage: ${(err as Error).message}`, "error")
+              );
+            return;
+          }
+          pi.sendUserMessage(`[📱 @${msg.username} via ${msg.transport}]: ${text}`, {
+            deliverAs: "followUp",
+          });
+          await transportManager
+            .sendMessage(
+              msg.chatId,
+              msg.transport,
+              "📥 Queued for after the current turn.",
+              pendingRemoteChat?.threadRootId
+            )
+            .catch((err) =>
+              ctx.ui.notify(`Failed to send !queue ack: ${(err as Error).message}`, "error")
+            );
+          return;
+        }
+
+        const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${msg.content}`;
+        // Idle messages start a turn; busy ones steer the running turn. Queueing
+        // is opt-in through "!queue" so a reply does not silently wait.
+        pi.sendUserMessage(
+          taggedMessage,
+          ctx.isIdle() ? undefined : { deliverAs: "steer" }
+        );
+      },
+      now: () => new Date(),
+    });
+
     // Initialize the Matrix transport in the background (non-blocking)
     (async () => {
       if (config.matrix?.homeserverUrl && config.matrix?.accessToken) {
@@ -238,14 +416,14 @@ export default function (pi: ExtensionAPI): void {
       // Auto-connect if configured
       const transports = transportManager.getAllTransports();
       if (transports.length > 0 && shouldAutoConnect()) {
-        if (!acquireLock()) {
+        if (!acquireLock(sessionId)) {
           ctx.ui.notify("ℹ️ matrix-bridge: another instance is already connected — skipping auto-connect", "info");
         } else {
           try {
             await transportManager.connectAll();
             updateWidget();
           } catch (err) {
-            releaseLock();
+            releaseLock(sessionId);
             ctx.ui.notify(`⚠️ Some transports failed to connect: ${(err as Error).message}`, "warning");
           }
         }
@@ -255,89 +433,17 @@ export default function (pi: ExtensionAPI): void {
     });
 
     transportManager.onMessage((msg) => {
-      // "stop" interrupts the current turn. Accept a bare word or a / or !
-      // prefix ("stop", "/stop", "!stop"). It's a reserved word for any
-      // authorized user (onMessage only fires post-auth) and is not forwarded
-      // to the agent.
-      const stripped = msg.content.trim().replace(/^[/!]/, "").toLowerCase();
-      if (stripped === "stop") {
-        if (!ctx.isIdle()) ctx.abort();
-        // Clear the typing indicator left over from the interrupted turn so the
-        // client stops showing the "thinking" animation immediately.
-        transportManager.stopTyping(msg.chatId, msg.transport).catch(() => {});
-        transportManager
-          .sendMessage(msg.chatId, msg.transport, "⏹️ Stopped the current turn.")
-          .catch((err) =>
-            ctx.ui.notify(`Failed to send stop ack: ${(err as Error).message}`, "error")
-          );
-        return;
+      void router?.handle(msg).catch((err) => {
+        ctx.ui.notify(`❌ matrix-bridge routing error: ${(err as Error).message}`, "error");
+      });
+    });
+
+    // Redacting a thread root does not delete the thread: keep the binding and
+    // let /list report that the root is gone.
+    transportManager.onRedaction((roomId, eventId) => {
+      if (bindings.markRootRedacted(roomId, eventId)) {
+        writeSessionBindings(bindings.all(), sessionId, bindingsPath);
       }
-
-      pendingRemoteChat = {
-        chatId: msg.chatId,
-        transport: msg.transport,
-        username: msg.username,
-        messageId: msg.messageId,
-      };
-
-      // Known "!commands" run a host session action; everything else (unknown
-      // "!text", all "/text") keeps flowing through sendUserMessage. Bridge
-      // admin commands ("!help", ...) never reach this point: the auth layer
-      // consumes them first.
-      if (isHostCommand(msg.content)) {
-        const hostCtx = ctx as unknown as HostCommandContext;
-        const hostSession = pi as unknown as HostCommandSession;
-        transportManager.stopTyping(msg.chatId, msg.transport).catch(() => {});
-        void handleHostCommand(
-          msg.content,
-          {
-            compact: (instructions) => hostCtx.compact(instructions),
-            resolveModel: (spec) => hostCtx.models.resolve(spec),
-            getModel: () => hostCtx.model,
-            setModel: (model) => hostSession.setModel(model),
-            getThinkingLevel: () => hostSession.getThinkingLevel(),
-            setThinkingLevel: (level) => hostSession.setThinkingLevel(level),
-          },
-          (text) => transportManager.sendMessage(msg.chatId, msg.transport, text)
-        ).catch((err) =>
-          ctx.ui.notify(
-            `❌ Host command failed: ${err instanceof Error ? err.message : String(err)}`,
-            "error"
-          )
-        );
-        return;
-      }
-
-      // "!queue <text>" is the explicit after-yield path: the host holds the
-      // message until the running turn finishes. Everything else steers into a
-      // running turn, which is what a Matrix reply normally means (and avoids
-      // the #10 crash the old followUp default worked around).
-      const queued = /^!\s*queue\b\s*([\s\S]*)$/i.exec(msg.content.trim());
-      if (queued) {
-        const text = queued[1].trim();
-        if (text.length === 0) {
-          transportManager
-            .sendMessage(msg.chatId, msg.transport, "Usage: !queue <message>")
-            .catch((err) =>
-              ctx.ui.notify(`Failed to send !queue usage: ${(err as Error).message}`, "error")
-            );
-          return;
-        }
-        pi.sendUserMessage(`[📱 @${msg.username} via ${msg.transport}]: ${text}`, {
-          deliverAs: "followUp",
-        });
-        transportManager
-          .sendMessage(msg.chatId, msg.transport, "📥 Queued for after the current turn.")
-          .catch((err) =>
-            ctx.ui.notify(`Failed to send !queue ack: ${(err as Error).message}`, "error")
-          );
-        return;
-      }
-
-      const taggedMessage = `[📱 @${msg.username} via ${msg.transport}]: ${msg.content}`;
-      // Idle messages start a turn; busy ones steer the running turn. Queueing
-      // is opt-in through "!queue" so a reply does not silently wait.
-      pi.sendUserMessage(taggedMessage, ctx.isIdle() ? undefined : { deliverAs: "steer" });
     });
 
     transportManager.onError((err, transport) => {
@@ -351,17 +457,25 @@ export default function (pi: ExtensionAPI): void {
    * Handle turn start - send typing indicator
    */
   pi.on("turn_start", async (_event, _context) => {
-    // Reset per-turn streaming state and cache the toggle for the hot path
-    // (message_update fires per token — avoid a config file read each time).
-    thinkingStream.msgId = null;
-    thinkingStream.lastText = "";
-    thinkingStream.lastEditAt = 0;
-    responseStream.msgId = null;
-    responseStream.lastText = "";
-    responseStream.lastEditAt = 0;
+    turnChat = pendingRemoteChat;
+    const activeSource =
+      responseStream.sourceMessageId ?? thinkingStream.sourceMessageId;
+    const sameSource =
+      !!pendingRemoteChat &&
+      !!activeSource &&
+      pendingRemoteChat.messageId === activeSource;
+
+    // One Matrix user message can span several internal turns (tool calls,
+    // continuation). Keep the same streamed message for all of them; only a new
+    // inbound message starts a fresh one. This also prevents an in-flight
+    // streamed message from being orphaned when turn_start fires again.
+    if (!sameSource) {
+      resetStream(thinkingStream);
+      resetStream(responseStream);
+      streamedText = "";
+      toolEntries = [];
+    }
     streamEditInFlight = false;
-    streamedText = "";
-    toolEntries = [];
     const cfg = loadConfig();
     turnShowThinking = cfg.hideThinking !== true;
     turnShowTools = cfg.hideToolCalls !== true;
@@ -384,12 +498,12 @@ export default function (pi: ExtensionAPI): void {
    * steer/stop a wrong turn before it commits.
    */
   pi.on("message_update", async (event, _context) => {
-    if (!pendingRemoteChat || streamEditInFlight) return;
+    if (!turnChat || streamEditInFlight) return;
 
     const message = event.message as AssistantMessage;
     if (!Array.isArray(message?.content)) return;
 
-    const chat = pendingRemoteChat;
+    const chat = turnChat;
     streamEditInFlight = true;
     try {
       if (turnShowThinking) {
@@ -416,7 +530,7 @@ export default function (pi: ExtensionAPI): void {
    * appended to the live response message.
    */
   pi.on("tool_execution_start", async (event, _context) => {
-    if (!pendingRemoteChat || !turnShowTools) return;
+    if (!turnChat || !turnShowTools) return;
 
     // Record first so it's never lost — turn_end renders from toolEntries even if
     // the live edit below is skipped (e.g. a render is mid-flight).
@@ -428,7 +542,7 @@ export default function (pi: ExtensionAPI): void {
    * Append each tool's output under its call line once it finishes.
    */
   pi.on("tool_execution_end", async (event, _context) => {
-    if (!pendingRemoteChat || !turnShowTools) return;
+    if (!turnChat || !turnShowTools) return;
 
     const entry = toolEntries.find((e) => e.id === event.toolCallId);
     if (!entry) return;
@@ -441,21 +555,33 @@ export default function (pi: ExtensionAPI): void {
    * Handle turn end - send response back to messenger
    */
   pi.on("turn_end", async (event, _context) => {
-    if (!pendingRemoteChat) return;
-    const chat = pendingRemoteChat;
+    const chat = turnChat ?? pendingRemoteChat;
+    if (!chat) return;
+
+    // A binding can move (or disappear) mid-turn. Finalize messages that were
+    // already streamed into their original thread, but never send a new final
+    // message into a thread this session no longer owns.
+    const stillBound =
+      !!chat.threadRootId && !!bindings.get(chat.chatId, chat.threadRootId);
 
     try {
       const message = event.message as AssistantMessage;
       const hasPendingTools = hasToolCalls(message);
       const config = loadConfig();
 
-      // Finalize the streamed thinking message — the last live edit may have
-      // been throttled, so push the complete reasoning once the turn ends.
+      // Finalize the streamed thinking message in the thread it was sent to.
       if (!config.hideThinking && thinkingStream.msgId) {
         const finalThinking = `💭 ${extractThinkingFromMessage(message)}`;
+        const target = thinkingStream.chat ?? chat;
         if (finalThinking !== thinkingStream.lastText) {
           await transportManager
-            .editMessage(chat.chatId, chat.transport, thinkingStream.msgId, finalThinking)
+            .editMessage(
+              target.chatId,
+              target.transport,
+              thinkingStream.msgId,
+              finalThinking,
+              target.threadRootId
+            )
             .catch(() => {});
         }
       }
@@ -464,40 +590,48 @@ export default function (pi: ExtensionAPI): void {
       // accumulated from the tool execution events this turn.
       streamedText = extractTextFromMessage(message).trim();
       const fullText = renderResponse();
-
-      if (!fullText) {
-        // Nothing to send this turn (e.g. pure thinking, or hidden tool calls);
-        // keep pendingRemoteChat so a future turn's response routes correctly.
-        return;
-      }
+      const target = responseStream.chat ?? chat;
 
       if (responseStream.msgId) {
-        // Finalize the streamed response message in place.
-        if (fullText !== responseStream.lastText) {
+        // Finalize the streamed response message in place, even if the binding
+        // moved after it was sent.
+        if (fullText && fullText !== responseStream.lastText) {
           await transportManager.editMessage(
-            chat.chatId,
-            chat.transport,
+            target.chatId,
+            target.transport,
             responseStream.msgId,
-            fullText
+            fullText,
+            target.threadRootId
           );
         }
-      } else {
+      } else if (fullText && stillBound) {
         // Nothing was streamed (e.g. a tool-only turn) — send it now, chunked.
         for (const chunk of splitMessage(fullText, 4000)) {
-          await transportManager.sendMessage(chat.chatId, chat.transport, chunk);
+          await transportManager.sendMessage(
+            target.chatId,
+            target.transport,
+            chunk,
+            target.threadRootId
+          );
         }
       }
 
       if (!hasPendingTools) {
-        pendingRemoteChat = null;
+        if (pendingRemoteChat?.messageId === chat.messageId) {
+          pendingRemoteChat = null;
+        }
+        turnChat = null;
       }
     } catch (err) {
-      const transport = pendingRemoteChat?.transport ?? "unknown";
+      const transport = chat.transport ?? "unknown";
       ctx.ui.notify(
         `Failed to send response to ${transport}: ${(err as Error).message}`,
         "error"
       );
-      pendingRemoteChat = null;
+      if (pendingRemoteChat?.messageId === chat.messageId) {
+        pendingRemoteChat = null;
+        turnChat = null;
+      }
     }
   });
 
@@ -505,8 +639,9 @@ export default function (pi: ExtensionAPI): void {
    * Cleanup on session exit — release lock and disconnect transports
    */
   pi.on("session_shutdown", async (_event, _context) => {
+    unregisterSession(sessionId);
     await transportManager.disconnectAll();
-    releaseLock();
+    releaseLock(sessionId);
   });
 
   /**
@@ -545,13 +680,19 @@ export default function (pi: ExtensionAPI): void {
           "/matrix-bridge toggletools       Toggle tool call visibility",
           "/matrix-bridge togglethinking    Toggle live thinking (💭) visibility",
           "",
+          "Threads (send in Matrix):",
+          "  /bind            Bind this session to the current thread (moves an existing binding)",
+          "  /unbind          Detach the current thread",
+          "  /list            List bindings, owners and last activity",
+          "  /stop            Interrupt this thread's turn",
+          "",
           "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
         ];
         context.ui.notify(helpText.join("\n"), "info");
         break;
       }
       case "connect":
-        if (!acquireLock()) {
+        if (!acquireLock(sessionId)) {
           context.ui.notify("⚠️ Another matrix-bridge instance is already connected. Run /matrix-bridge disconnect there first.", "warning");
           break;
         }
@@ -560,7 +701,7 @@ export default function (pi: ExtensionAPI): void {
           context.ui.notify("✅ Connected to all configured transports", "info");
           updateWidget();
         } catch (err) {
-          releaseLock();
+          releaseLock(sessionId);
           context.ui.notify(
             `❌ Connection failed: ${(err as Error).message}`,
             "error"
@@ -570,7 +711,7 @@ export default function (pi: ExtensionAPI): void {
 
       case "disconnect": {
         await transportManager.disconnectAll();
-        releaseLock();
+        releaseLock(sessionId);
         context.ui.notify("🔌 Disconnected from all transports", "info");
         updateWidget();
         break;
@@ -601,12 +742,12 @@ export default function (pi: ExtensionAPI): void {
             saveConfig(config);
             const matrixProvider = new MatrixProvider(config.matrix, auth);
             transportManager.addTransport(matrixProvider);
-            if (acquireLock()) {
+            if (acquireLock(sessionId)) {
               try {
                 await matrixProvider.connect();
                 context.ui.notify("✅ Matrix configured and connected", "info");
               } catch (err) {
-                releaseLock();
+                releaseLock(sessionId);
                 context.ui.notify(`⚠️ Matrix setup error: ${(err as Error).message}`, "error");
               }
             } else {
@@ -637,6 +778,9 @@ export default function (pi: ExtensionAPI): void {
         const status = transportManager.getStatus();
         const lines = [
           "━━━ Matrix Bridge Status ━━━",
+          "",
+          `Session: ${sessionId}`,
+          `Bindings: ${bindings.all().length} (this session: ${bindings.forSession(sessionId).length})`,
           "",
           "Transports:",
           ...status.map(

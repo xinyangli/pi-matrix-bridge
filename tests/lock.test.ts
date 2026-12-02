@@ -129,4 +129,23 @@ describe('lock', () => {
     acquireLock();
     expect(existsSync(join(tmpDir, '.pi'))).toBe(true);
   });
+
+  it('uses a session-scoped lock file when a session id is given', async () => {
+    const { acquireLock, releaseLock } = await importLock(tmpDir);
+    expect(acquireLock('work tree/one')).toBe(true);
+    expect(existsSync(join(tmpDir, '.pi', 'matrix-bridge-work_tree_one.lock'))).toBe(true);
+    expect(existsSync(join(tmpDir, '.pi', 'matrix-bridge.lock'))).toBe(false);
+
+    releaseLock('work tree/one');
+    expect(existsSync(join(tmpDir, '.pi', 'matrix-bridge-work_tree_one.lock'))).toBe(false);
+  });
+
+  it('different session ids do not share a lock file', async () => {
+    const { acquireLock, releaseLock } = await importLock(tmpDir);
+    acquireLock('one');
+    releaseLock('one');
+    expect(acquireLock('two')).toBe(true);
+    expect(existsSync(join(tmpDir, '.pi', 'matrix-bridge-two.lock'))).toBe(true);
+    releaseLock('two');
+  });
 });
