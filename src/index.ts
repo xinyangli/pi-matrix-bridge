@@ -34,6 +34,18 @@ interface StreamState {
   msgId: string | null;
   lastText: string;
   lastEditAt: number;
+  /** Where this streamed message lives. Kept even if pending chat changes. */
+  chat?: RoutedRemoteChat;
+  /** Matrix event that started the turn this stream belongs to. */
+  sourceMessageId?: string;
+}
+
+function resetStream(state: StreamState): void {
+  state.msgId = null;
+  state.lastText = "";
+  state.lastEditAt = 0;
+  state.chat = undefined;
+  state.sourceMessageId = undefined;
 }
 
 /**
@@ -61,6 +73,8 @@ interface HostCommandSession {
 export default function (pi: ExtensionAPI): void {
   const transportManager = new TransportManager();
   let pendingRemoteChat: RoutedRemoteChat | null = null;
+  /** Chat for the turn currently streaming; immune to pending-chat changes. */
+  let turnChat: RoutedRemoteChat | null = null;
   let auth: ChallengeAuth;
   let ctx: ExtensionContext;
   let router: ThreadRouter | null = null;
@@ -185,20 +199,25 @@ export default function (pi: ExtensionAPI): void {
     const now = Date.now();
     if (!force && state.msgId && now - state.lastEditAt < STREAM_EDIT_THROTTLE_MS) return;
 
+    // Once a stream has chosen a room/thread, keep editing that message even if
+    // the binding moved or a newer Matrix message changed `pendingRemoteChat`.
+    const target = state.chat ?? chat;
+    state.chat = target;
+    state.sourceMessageId = target.messageId;
     if (!state.msgId) {
       state.msgId = await transportManager.sendMessage(
-        chat.chatId,
-        chat.transport,
+        target.chatId,
+        target.transport,
         text,
-        chat.threadRootId
+        target.threadRootId
       );
     } else {
       await transportManager.editMessage(
-        chat.chatId,
-        chat.transport,
+        target.chatId,
+        target.transport,
         state.msgId,
         text,
-        chat.threadRootId
+        target.threadRootId
       );
     }
     state.lastText = text;
@@ -231,8 +250,8 @@ export default function (pi: ExtensionAPI): void {
    * render (or turn_end), so nothing is lost.
    */
   async function flushResponse(): Promise<void> {
-    if (!pendingRemoteChat || streamEditInFlight) return;
-    const chat = pendingRemoteChat;
+    if (!turnChat || streamEditInFlight) return;
+    const chat = turnChat;
     streamEditInFlight = true;
     try {
       await pushResponse(chat, true);
@@ -308,6 +327,7 @@ export default function (pi: ExtensionAPI): void {
       getPendingChat: () => pendingRemoteChat,
       setPendingChat: (chat) => {
         pendingRemoteChat = chat;
+        if (!chat) turnChat = null;
       },
       forward: async (msg) => {
         // Known "!commands" run a host session action and reply in the same
@@ -334,7 +354,10 @@ export default function (pi: ExtensionAPI): void {
                 pendingRemoteChat?.threadRootId
               )
           );
-          if (ctx.isIdle()) pendingRemoteChat = null;
+          if (ctx.isIdle()) {
+            pendingRemoteChat = null;
+            turnChat = null;
+          }
           return;
         }
 
@@ -403,17 +426,25 @@ export default function (pi: ExtensionAPI): void {
    * Handle turn start - send typing indicator
    */
   pi.on("turn_start", async (_event, _context) => {
-    // Reset per-turn streaming state and cache the toggle for the hot path
-    // (message_update fires per token — avoid a config file read each time).
-    thinkingStream.msgId = null;
-    thinkingStream.lastText = "";
-    thinkingStream.lastEditAt = 0;
-    responseStream.msgId = null;
-    responseStream.lastText = "";
-    responseStream.lastEditAt = 0;
+    turnChat = pendingRemoteChat;
+    const activeSource =
+      responseStream.sourceMessageId ?? thinkingStream.sourceMessageId;
+    const sameSource =
+      !!pendingRemoteChat &&
+      !!activeSource &&
+      pendingRemoteChat.messageId === activeSource;
+
+    // One Matrix user message can span several internal turns (tool calls,
+    // continuation). Keep the same streamed message for all of them; only a new
+    // inbound message starts a fresh one. This also prevents an in-flight
+    // streamed message from being orphaned when turn_start fires again.
+    if (!sameSource) {
+      resetStream(thinkingStream);
+      resetStream(responseStream);
+      streamedText = "";
+      toolEntries = [];
+    }
     streamEditInFlight = false;
-    streamedText = "";
-    toolEntries = [];
     const cfg = loadConfig();
     turnShowThinking = cfg.hideThinking !== true;
     turnShowTools = cfg.hideToolCalls !== true;
@@ -436,12 +467,12 @@ export default function (pi: ExtensionAPI): void {
    * steer/stop a wrong turn before it commits.
    */
   pi.on("message_update", async (event, _context) => {
-    if (!pendingRemoteChat || streamEditInFlight) return;
+    if (!turnChat || streamEditInFlight) return;
 
     const message = event.message as AssistantMessage;
     if (!Array.isArray(message?.content)) return;
 
-    const chat = pendingRemoteChat;
+    const chat = turnChat;
     streamEditInFlight = true;
     try {
       if (turnShowThinking) {
@@ -468,7 +499,7 @@ export default function (pi: ExtensionAPI): void {
    * appended to the live response message.
    */
   pi.on("tool_execution_start", async (event, _context) => {
-    if (!pendingRemoteChat || !turnShowTools) return;
+    if (!turnChat || !turnShowTools) return;
 
     // Record first so it's never lost — turn_end renders from toolEntries even if
     // the live edit below is skipped (e.g. a render is mid-flight).
@@ -480,7 +511,7 @@ export default function (pi: ExtensionAPI): void {
    * Append each tool's output under its call line once it finishes.
    */
   pi.on("tool_execution_end", async (event, _context) => {
-    if (!pendingRemoteChat || !turnShowTools) return;
+    if (!turnChat || !turnShowTools) return;
 
     const entry = toolEntries.find((e) => e.id === event.toolCallId);
     if (!entry) return;
@@ -493,33 +524,32 @@ export default function (pi: ExtensionAPI): void {
    * Handle turn end - send response back to messenger
    */
   pi.on("turn_end", async (event, _context) => {
-    if (!pendingRemoteChat) return;
-    const chat = pendingRemoteChat;
+    const chat = turnChat ?? pendingRemoteChat;
+    if (!chat) return;
 
-    // An unbind during an active turn detaches the conversation: drop the
-    // response instead of leaking it into a thread that is no longer bound.
-    if (!chat.threadRootId || !bindings.get(chat.chatId, chat.threadRootId)) {
-      pendingRemoteChat = null;
-      return;
-    }
+    // A binding can move (or disappear) mid-turn. Finalize messages that were
+    // already streamed into their original thread, but never send a new final
+    // message into a thread this session no longer owns.
+    const stillBound =
+      !!chat.threadRootId && !!bindings.get(chat.chatId, chat.threadRootId);
 
     try {
       const message = event.message as AssistantMessage;
       const hasPendingTools = hasToolCalls(message);
       const config = loadConfig();
 
-      // Finalize the streamed thinking message — the last live edit may have
-      // been throttled, so push the complete reasoning once the turn ends.
+      // Finalize the streamed thinking message in the thread it was sent to.
       if (!config.hideThinking && thinkingStream.msgId) {
         const finalThinking = `💭 ${extractThinkingFromMessage(message)}`;
+        const target = thinkingStream.chat ?? chat;
         if (finalThinking !== thinkingStream.lastText) {
           await transportManager
             .editMessage(
-              chat.chatId,
-              chat.transport,
+              target.chatId,
+              target.transport,
               thinkingStream.msgId,
               finalThinking,
-              chat.threadRootId
+              target.threadRootId
             )
             .catch(() => {});
         }
@@ -529,46 +559,48 @@ export default function (pi: ExtensionAPI): void {
       // accumulated from the tool execution events this turn.
       streamedText = extractTextFromMessage(message).trim();
       const fullText = renderResponse();
-
-      if (!fullText) {
-        // Nothing to send this turn (e.g. pure thinking, or hidden tool calls);
-        // keep pendingRemoteChat so a future turn's response routes correctly.
-        return;
-      }
+      const target = responseStream.chat ?? chat;
 
       if (responseStream.msgId) {
-        // Finalize the streamed response message in place.
-        if (fullText !== responseStream.lastText) {
+        // Finalize the streamed response message in place, even if the binding
+        // moved after it was sent.
+        if (fullText && fullText !== responseStream.lastText) {
           await transportManager.editMessage(
-            chat.chatId,
-            chat.transport,
+            target.chatId,
+            target.transport,
             responseStream.msgId,
             fullText,
-            chat.threadRootId
+            target.threadRootId
           );
         }
-      } else {
+      } else if (fullText && stillBound) {
         // Nothing was streamed (e.g. a tool-only turn) — send it now, chunked.
         for (const chunk of splitMessage(fullText, 4000)) {
           await transportManager.sendMessage(
-            chat.chatId,
-            chat.transport,
+            target.chatId,
+            target.transport,
             chunk,
-            chat.threadRootId
+            target.threadRootId
           );
         }
       }
 
       if (!hasPendingTools) {
-        pendingRemoteChat = null;
+        if (pendingRemoteChat?.messageId === chat.messageId) {
+          pendingRemoteChat = null;
+        }
+        turnChat = null;
       }
     } catch (err) {
-      const transport = pendingRemoteChat?.transport ?? "unknown";
+      const transport = chat.transport ?? "unknown";
       ctx.ui.notify(
         `Failed to send response to ${transport}: ${(err as Error).message}`,
         "error"
       );
-      pendingRemoteChat = null;
+      if (pendingRemoteChat?.messageId === chat.messageId) {
+        pendingRemoteChat = null;
+        turnChat = null;
+      }
     }
   });
 

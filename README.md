@@ -321,7 +321,10 @@ session. That is replaced with default-deny thread routing:
   acknowledgements are sent with `m.relates_to: { rel_type: "m.thread",
   event_id: <root>, is_falling_back: true }`, so they stay in the bound thread.
   Streamed edits are `m.replace` events targeting the already-threaded message
-  (MSC2676: an edit does not repeat the thread relation).
+  (MSC2676: an edit does not repeat the thread relation). A stream is pinned to
+  the message/thread it first used, so internal turns and a `/bind` redirect
+  cannot make later edits target a different thread; a mid-turn redirect
+  finalizes the old streamed message where it already lives.
 - Bindings persist in `~/.pi/matrix-bridge-bindings.json` (override with
   `PI_MATRIX_BRIDGE_BINDINGS` or `bindingsPath`) as one row per session id. Writes
   are atomic and merge other sessions from disk. A **resumed/restarted** session

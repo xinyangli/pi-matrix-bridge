@@ -35,6 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a thread. Dead-process entries are removed lazily; a binding whose owner is
   gone remains visible as `not running`.
 
+### Fixed
+- **Streaming edits after a thread change.** A streamed response is now tied to
+  the Matrix message/thread it was first sent to, so later edits do not drift to
+  a new thread when `/bind` redirects the session. Repeated internal
+  `turn_start` events for the same inbound message reuse that streamed message
+  instead of orphaning the partial text and posting a duplicate final answer. If
+  the binding moves mid-turn, the already-visible old message is finalized in its
+  own thread, and no new response is sent into the old, now-unbound thread.
+
 ## [0.5.0] - 2026-06-07
 
 ### Added
